@@ -30,6 +30,10 @@ discover files, map categories to packages, and extract layout/style data.
 | `WptSupport` | Feature-based supported/skipped classification + skip statistics |
 | `WptToFixtureConverter` | WPT HTML -> taffy fixture conversion |
 
+Upstream's own fixtures are a separate suite: `UpstreamFixtureTest` runs `tests/xml` of the
+upstream repository as it is, packed by `gentest/pack-upstream-fixtures.py`. Repack it when the
+port moves to a newer upstream commit.
+
 ## Requirements
 
 * JDK 21 (Gradle toolchain).
