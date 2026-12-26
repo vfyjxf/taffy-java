@@ -1419,6 +1419,15 @@ public class TaffyTree {
         }
     }
 
+    /** Makes the next final layout of a node run again, while the sizes that it was measured at stay cached. */
+    void discardFinalLayout(NodeId node) {
+        NodeData data = nodeAt(node.getId());
+        if (data != null) {
+            data.getCache().discardFinalEntry();
+            data.clearFlexResultCache();
+        }
+    }
+
     /**
      * Gets the cache entry for a node.
      *

@@ -39,6 +39,8 @@ public class LayoutComputer {
     private final TaffyTree tree;
     private final MeasureFunc defaultMeasureFunc;
     private final MeasureFunction defaultMeasureFunction;
+    /** Counts the final layouts of nodes with children, each of which overwrites the layouts of those children. */
+    private int containerLayouts;
 
     /**
      * Creates a layout computer with a legacy default measure function.
@@ -753,6 +755,7 @@ public class LayoutComputer {
             return computeLeafLayout(node, inputs, style);
         }
 
+        int containerLayoutsBefore = containerLayouts;
         LayoutOutput output = switch (display) {
             // Flow-root lays its children out with the block algorithm too; its difference from
             // BLOCK is that it establishes a new block formatting context (handled by
@@ -762,6 +765,13 @@ public class LayoutComputer {
             case GRID -> computeGridLayout(node, inputs, style);
             default -> computeLeafLayout(node, inputs, style);
         };
+        if (inputs.runMode() == RunMode.PERFORM_LAYOUT) {
+            containerLayouts++;
+        } else if (containerLayouts != containerLayoutsBefore) {
+            // Finding a baseline lays children out for real, so what is stored below this node is no longer what its
+            // last final layout left there.
+            tree.discardFinalLayout(node);
+        }
         return style.getContain().suppressesBaseline() ? output.withoutBaselines() : output;
     }
 

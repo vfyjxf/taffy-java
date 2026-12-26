@@ -702,12 +702,16 @@ public final class LayoutCache {
         return wasAlreadyEmpty;
     }
 
-    private void clearEntries() {
+    void discardFinalEntry() {
         if (finalLayoutEntry != null) {
             finalLayoutEntry.invalidate();
         }
         finalEntryContextFree = false;
         finalEntryDirection = -1;
+    }
+
+    private void clearEntries() {
+        discardFinalEntry();
         cacheDirection = null;
         for (int i = 0; i < CACHE_SIZE; i++) {
             CacheEntry<FloatSize> entry = measureEntries[i];
