@@ -1,9 +1,9 @@
 package dev.vfyjxf.taffy.tree;
 
+import dev.vfyjxf.taffy.geometry.FloatLine;
 import dev.vfyjxf.taffy.geometry.FloatPoint;
 import dev.vfyjxf.taffy.geometry.FloatRect;
 import dev.vfyjxf.taffy.geometry.FloatSize;
-import dev.vfyjxf.taffy.geometry.FloatSupplier;
 import dev.vfyjxf.taffy.geometry.TaffyLine;
 import dev.vfyjxf.taffy.geometry.TaffyPoint;
 import dev.vfyjxf.taffy.geometry.TaffyRect;
@@ -28,18 +28,20 @@ import dev.vfyjxf.taffy.style.TaffyPosition;
 import dev.vfyjxf.taffy.style.TaffyStyle;
 import dev.vfyjxf.taffy.style.TrackSizingFunction;
 import dev.vfyjxf.taffy.tree.grid.NamedLineResolver;
+import dev.vfyjxf.taffy.util.AlignmentHelper;
+import dev.vfyjxf.taffy.util.BaselineHelper;
 import dev.vfyjxf.taffy.util.ContentSizeUtil;
 import dev.vfyjxf.taffy.util.Resolve;
+import dev.vfyjxf.taffy.util.ScrollableOverflowUtil;
+import dev.vfyjxf.taffy.util.SizingKeyword;
 import dev.vfyjxf.taffy.util.TaffyMath;
-import it.unimi.dsi.fastutil.floats.FloatArrayList;
-import it.unimi.dsi.fastutil.floats.FloatList;
-import it.unimi.dsi.fastutil.ints.Int2FloatMap;
-import it.unimi.dsi.fastutil.ints.Int2FloatOpenHashMap;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
-import it.unimi.dsi.fastutil.ints.IntList;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static java.lang.Float.NaN;
 
@@ -56,368 +58,255 @@ import static java.lang.Float.NaN;
  */
 public class GridComputer {
 
+    /**
+     * The maximum number of tracks in each direction from the start of the explicit grid (line 0 in
+     * OriginZero coordinates), and the maximum span of a single grid item.
+     * <p>
+     * Per <a href="https://www.w3.org/TR/css-grid-1/#overlarge-grids">CSS Grid over-large grids</a>
+     * grids are clamped to this many tracks in each axis. Upstream taffy enforces the same limit in
+     * {@code src/compute/grid/types/coordinates.rs} (GR-05 / #986) because it stores grid lines and
+     * spans in {@code i16}/{@code u16}; this port uses {@code int} so the limit is defensive rather
+     * than an overflow requirement, but it must still be enforced so that pathological styles cannot
+     * allocate or iterate over an unbounded number of tracks, lines or cells.
+     */
+    static final int MAX_GRID_TRACKS = 10_000;
+
+    /**
+     * Sentinel returned by the sparse occupancy matrix when an area is entirely free (no collision
+     * jump) and when no sparse placement cursor exists for a track. Real values are bounded grid
+     * lines, so {@link Integer#MIN_VALUE} cannot collide with a valid result.
+     */
+    private static final int NO_COLLISION = Integer.MIN_VALUE;
+    private static final int NO_CURSOR = Integer.MIN_VALUE;
+
+    /** The lowest valid grid line in OriginZero coordinates. */
+    static final int MIN_OZ_LINE = -MAX_GRID_TRACKS;
+
+    /** The highest valid grid line in OriginZero coordinates. */
+    static final int MAX_OZ_LINE = MAX_GRID_TRACKS;
+
     private final LayoutComputer layoutComputer;
+
+    /**
+     * The pass-scoped grid item-list cache; see {@link CachedGridItemList}.
+     */
+    private static final ThreadLocal<GridItemListCache> ITEM_LIST_CACHE =
+        ThreadLocal.withInitial(GridItemListCache::new);
+
+    /**
+     * The maximum number of {@link GridItem}s one pass may pin in {@link #ITEM_LIST_CACHE}. A large
+     * tree is bound rather than allowed to retain every container's item metadata until the pass
+     * ends; beyond the bound the cache is dropped and rebuilt (correct, just uncached).
+     */
+    private static final int MAX_CACHED_ITEMS = 1 << 16;
+
+    /**
+     * A grid container's item list that survives from one layout pass to the next, stored on the
+     * container's {@link NodeData}.
+     *
+     * <p>An item list is a pure function of the direct children's styles and their order, the
+     * container's own alignment and expanded templates, its resolved direction and - only when some
+     * child value or the parsed placement resolves against it - the container's content-box size.
+     * The stamps captured here let a later pass reuse the list without resolving every child style
+     * again: the container's own content version, its child-list version, each in-flow direct
+     * child's content version, the resolved container direction and the inner-size basis are
+     * compared. A child style change therefore invalidates only its direct parent's list.</p>
+     *
+     * <p>Out-of-flow and {@code display: none} children are not part of the item list and only
+     * share their index ({@code order}) with it, so their content versions are not compared: a
+     * change of an out-of-flow badge's size must not rebuild the list of the grid that hosts it.
+     * Their in-flow membership is compared instead, because a child that enters the flow becomes
+     * an item.</p>
+     *
+     * <p>The item metadata has no direction-derived field ({@code align-self}/{@code justify-self}
+     * are kept as keywords and resolved against the live styles by {@code placeItems}), but the
+     * direction is part of the key anyway: it is inherited, so an ancestor's direction change is
+     * not visible in the direct child's content version.</p>
+     *
+     * <p>Only style-derived metadata is stored; the per-pass results are reset before the list is
+     * consumed again. Because so many nodes can belong to all item lists, the retained entries are
+     * bounded by construction: every entry names a distinct in-flow direct child, a node has one
+     * parent, and a container replaces (or drops) its list when it rebuilds, so the tree-wide total
+     * cannot exceed the live node count.</p>
+     */
+    static final class GridItemCache {
+        private final List<GridItem> items;
+        private final long containerVersion;
+        private final long childrenVersion;
+        private final long[] childVersions;
+        private final boolean[] childInFlow;
+        private final TaffyDirection direction;
+        private final float innerWidth;
+        private final float innerHeight;
+        private final boolean innerSizeIndependent;
+
+        private GridItemCache(List<GridItem> items, long containerVersion, long childrenVersion,
+                              long[] childVersions, boolean[] childInFlow, TaffyDirection direction,
+                              FloatSize innerSize, boolean innerSizeIndependent) {
+            this.items = items;
+            this.containerVersion = containerVersion;
+            this.childrenVersion = childrenVersion;
+            this.childVersions = childVersions;
+            this.childInFlow = childInFlow;
+            this.direction = direction;
+            this.innerWidth = innerSize.width;
+            this.innerHeight = innerSize.height;
+            this.innerSizeIndependent = innerSizeIndependent;
+        }
+
+        private boolean matches(NodeData container, List<NodeId> children, TaffyTree tree,
+                                FloatSize innerSize, TaffyDirection direction) {
+            if (containerVersion != container.getContentVersion()
+                || childrenVersion != container.getChildrenVersion()
+                || this.direction != direction
+                || childVersions.length != children.size()) {
+                return false;
+            }
+            if (!innerSizeIndependent
+                && (Float.floatToIntBits(innerWidth) != Float.floatToIntBits(innerSize.width)
+                    || Float.floatToIntBits(innerHeight) != Float.floatToIntBits(innerSize.height))) {
+                return false;
+            }
+            for (int i = 0; i < childVersions.length; i++) {
+                NodeData child = tree.getNodeData(children.get(i));
+                if (child == null) {
+                    return false;
+                }
+                boolean inFlow = isInFlowGridItem(child.getStyle());
+                if (inFlow != childInFlow[i]) {
+                    return false;
+                }
+                if (inFlow && childVersions[i] != child.getContentVersion()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /**
+     * A grid container's item list kept for the duration of one layout pass.
+     *
+     * <p>A {@link GridComputer} is created per compute call (see {@code LayoutComputer}'s grid
+     * dispatch), so a pass-scoped cache cannot live on the instance: the pass is the lifetime of
+     * one {@link LayoutComputer} and of one direction epoch (the tree bumps it when a pass starts
+     * or a style/child list changes). The cache therefore lives on a thread-local keyed by the
+     * owning tree and epoch, so a later pass, another tree or a re-entrant pass discards it instead
+     * of observing styles that have since changed.</p>
+     *
+     * <p>Within a pass a container's item list is a pure function of its child styles, its child
+     * order, its expanded templates (auto-repetition counts), its own alignment and - only when a
+     * child value or the placement resolves against it - its inner size. None of those can change
+     * while the pass runs. Reusing the list is what keeps a container measured at several known
+     * sizes during track sizing (a 1x1 grid chain is generated once per measurement, up to ~45
+     * times in a single pass) from resolving every child style again. Only per-pass results are
+     * reset before a reused list is handed out; the style-derived metadata is kept.</p>
+     */
+    private static final class CachedGridItemList {
+        final List<GridItem> items;
+        final float innerWidth;
+        final float innerHeight;
+        /**
+         * Whether the item metadata and the parsed placements are independent of the container's
+         * inner size. When they are (the common case: no percentage or {@code calc()} child
+         * padding, border, size, min-size, max-size or margin, and no {@code auto-fill}/{@code
+         * auto-fit} template), the same list is valid for every inner size, so the measurements and
+         * the final layout of one pass share it.
+         */
+        final boolean innerSizeIndependent;
+
+        CachedGridItemList(List<GridItem> items, FloatSize innerSize, boolean innerSizeIndependent) {
+            this.items = items;
+            this.innerWidth = innerSize.width;
+            this.innerHeight = innerSize.height;
+            this.innerSizeIndependent = innerSizeIndependent;
+        }
+
+        boolean matches(FloatSize innerSize) {
+            if (innerSizeIndependent) {
+                return true;
+            }
+            return Float.floatToIntBits(innerWidth) == Float.floatToIntBits(innerSize.width)
+                   && Float.floatToIntBits(innerHeight) == Float.floatToIntBits(innerSize.height);
+        }
+    }
+
+    /**
+     * The per-pass grid item-list cache. The owning tree is held weakly: the cached items reference
+     * nothing of the tree, so a caller that stops using a tree does not keep it alive through this
+     * thread-local. {@link #epoch} is the tree's direction epoch; a different value means the pass
+     * is over (or a style/child-list change happened) and the entries are dropped.
+     */
+    private static final class GridItemListCache {
+        private WeakReference<TaffyTree> tree;
+        private long epoch = Long.MIN_VALUE;
+        private final Long2ObjectOpenHashMap<CachedGridItemList> lists = new Long2ObjectOpenHashMap<>();
+        private int cachedItems;
+
+        void store(long nodeId, List<GridItem> items, FloatSize innerSize, boolean innerSizeIndependent) {
+            CachedGridItemList previous = lists.put(nodeId,
+                new CachedGridItemList(items, innerSize, innerSizeIndependent));
+            if (previous != null) {
+                cachedItems -= previous.items.size();
+            }
+            cachedItems += items.size();
+            if (cachedItems > MAX_CACHED_ITEMS) {
+                // Bound the memory a single pass may pin. The list handed to the caller stays
+                // valid; only later lookups in this pass fall back to a rebuild.
+                lists.clear();
+                cachedItems = 0;
+            }
+        }
+    }
+
+    /**
+     * Returns the pass-scoped item-list cache for {@code tree}, discarding the entries of a
+     * previous pass (a different tree or a new direction epoch).
+     */
+    private static GridItemListCache itemListCache(TaffyTree tree) {
+        GridItemListCache cache = ITEM_LIST_CACHE.get();
+        long epoch = tree.currentDirectionEpoch();
+        TaffyTree cachedTree = cache.tree == null ? null : cache.tree.get();
+        if (cachedTree != tree || cache.epoch != epoch) {
+            cache.lists.clear();
+            cache.cachedItems = 0;
+            cache.tree = new WeakReference<>(tree);
+            cache.epoch = epoch;
+        }
+        return cache;
+    }
 
     public GridComputer(LayoutComputer layoutComputer) {
         this.layoutComputer = layoutComputer;
     }
 
     /**
-     * Internal data structure for grid items.
-     * Grid placement uses OriginZero coordinates where:
-     * - null means "auto" (needs auto-placement)
-     * - 0 is the start of the explicit grid
-     * - Positive values are lines after the explicit grid start
-     * - Negative values are lines before the explicit grid start (in negative implicit grid)
+     * Clamp an OriginZero grid line into the limited grid ({@code [-MAX_GRID_TRACKS, MAX_GRID_TRACKS]}).
      */
-    private static class GridItem {
-        NodeId nodeId;
-        int order;
-        FloatSize size;
-        FloatSize minSize;
-        FloatSize maxSize;
-        TaffySize<TaffyDimension> rawSize;      // Original unresolved size (for re-resolving with new grid area)
-        TaffySize<TaffyDimension> rawMinSize;   // Original unresolved min-size
-        TaffySize<TaffyDimension> rawMaxSize;   // Original unresolved max-size
-        BoxSizing boxSizing;          // Box sizing mode for padding/border adjustment
-        TaffyPosition position;
-        TaffyRect<LengthPercentageAuto> inset;
-        TaffyRect<LengthPercentageAuto> rawMargin;  // Original margin style (for special percentage resolution)
-        FloatRect margin;
-        FloatRect padding;
-        FloatRect border;
-        TaffyPoint<Overflow> overflow;
-        float scrollbarWidth;
-        Float aspectRatio;
-
-        // Is this a "compressible replaced element"? (CSS Sizing / Grid min-size-auto behavior)
-        // https://drafts.csswg.org/css-sizing-3/#min-content-zero
-        boolean isCompressibleReplaced;
-
-        // Grid placement (OriginZero coordinates, null means auto)
-        Integer columnStart;
-        Integer columnEnd;    // exclusive end index
-        Integer rowStart;
-        Integer rowEnd;       // exclusive end index
-        int columnSpan;   // number of columns to span
-        int rowSpan;      // number of rows to span
-
-        // Alignment
-        AlignItems alignSelf;
-        AlignItems justifySelf;
-
-        // Baseline alignment
-        float baseline = NaN;       // The item's first baseline (horizontal)
-        float baselineShim;   // Shim for baseline alignment that acts like an extra top margin
-
-        // Computed values
-        FloatSize computedSize;
-        FloatPoint location;
-
-        // Track crossing flags (for re-run logic)
-        boolean crossesIntrinsicColumn;
-        boolean crossesFlexibleColumn;
-        boolean crossesIntrinsicRow;
-        boolean crossesFlexibleRow;
-
-        // Caches for intrinsic size computation. These caches are only valid for a single run of the track-sizing algorithm.
-        // Cache for the available_space input to intrinsic sizing computation (for cache invalidation)
-        FloatSize availableSpaceCache;
-        // Cache for the min-content contribution
-        Float minContentContributionWidth;
-        Float minContentContributionHeight;
-        // Cache for the max-content contribution
-        Float maxContentContributionWidth;
-        Float maxContentContributionHeight;
-        // Cache for the minimum contribution
-        Float minimumContributionWidth;
-        Float minimumContributionHeight;
-
-        /**
-         * Compute the item's resolved margins for size contributions.
-         * Horizontal percentage margins always resolve to zero if the container size is indefinite
-         * as otherwise this would introduce a cyclic dependency.
-         *
-         * @param innerNodeWidth The inner width of the node, used for vertical percentage margins
-         * @return Size with width being sum of horizontal margins, height being sum of vertical margins
-         */
-        FloatSize getMarginAxisSumsWithBaselineShims(float innerNodeWidth) {
-            // Horizontal percentage margins resolve against 0 (not the container width)
-            // This is per CSS Grid spec to avoid cyclic dependencies
-            float left = Resolve.resolveLpaOrZero(rawMargin.left, 0f);
-            float right = Resolve.resolveLpaOrZero(rawMargin.right, 0f);
-            // Vertical percentage margins resolve against inner_node_width
-            float top = Resolve.resolveLpaOrZero(rawMargin.top, innerNodeWidth) + baselineShim;
-            float bottom = Resolve.resolveLpaOrZero(rawMargin.bottom, innerNodeWidth);
-            return new FloatSize(left + right, top + bottom);
-        }
-
-        /**
-         * Get min content contribution for width, using cache if available.
-         */
-        float getMinContentContributionWidthCached(
-            LayoutComputer layoutComputer,
-            FloatSize availableSpace,
-            FloatSize innerNodeSize) {
-            if (minContentContributionWidth != null) {
-                return minContentContributionWidth;
-            }
-            float contribution = computeMinContentContributionWidth(layoutComputer, availableSpace, innerNodeSize);
-            minContentContributionWidth = contribution;
-            return contribution;
-        }
-
-        /**
-         * Get max content contribution for width, using cache if available.
-         */
-        float getMaxContentContributionWidthCached(
-            LayoutComputer layoutComputer,
-            FloatSize availableSpace,
-            FloatSize innerNodeSize) {
-            if (maxContentContributionWidth != null) {
-                return maxContentContributionWidth;
-            }
-            float contribution = computeMaxContentContributionWidth(layoutComputer, availableSpace, innerNodeSize);
-            maxContentContributionWidth = contribution;
-            return contribution;
-        }
-
-        /**
-         * Get max content contribution for height, using cache if available.
-         */
-        float getMaxContentContributionHeightCached(
-            LayoutComputer layoutComputer,
-            FloatSize availableSpace,
-            FloatSize innerNodeSize) {
-            if (maxContentContributionHeight != null) {
-                return maxContentContributionHeight;
-            }
-            float contribution = computeMaxContentContributionHeight(layoutComputer, availableSpace, innerNodeSize);
-            maxContentContributionHeight = contribution;
-            return contribution;
-        }
-
-        /**
-         * Compute min content contribution for width axis.
-         * Uses measureChildSize for efficient sizing without full layout.
-         * <p>
-         * This method returns the contribution INCLUDING margin, matching the
-         * original behavior expected by callers in track sizing.
-         */
-        private float computeMinContentContributionWidth(
-            LayoutComputer layoutComputer,
-            FloatSize availableSpace,
-            FloatSize innerNodeSize) {
-            FloatSize marginAxisSums = getMarginAxisSumsWithBaselineShims(innerNodeSize.width);
-
-            // If explicit width is set, use it
-            if (!Float.isNaN(size.width)) {
-                return size.width + marginAxisSums.width;
-            }
-
-            // Compute known dimensions with stretch alignment and aspect ratio
-            FloatSize knownDimensions = computeKnownDimensions(availableSpace, innerNodeSize);
-
-            // Build available space for measurement - match Rust's available_space.map() logic
-            // Both axes: Some(size) -> Definite(size), None -> MinContent
-            AvailableSpace widthAvail = !Float.isNaN(availableSpace.width)
-                                        ? AvailableSpace.definite(availableSpace.width)
-                                        : AvailableSpace.minContent();
-            AvailableSpace heightAvail = !Float.isNaN(availableSpace.height)
-                                         ? AvailableSpace.definite(availableSpace.height)
-                                         : AvailableSpace.minContent();
-
-            // Use measureChildSize for efficient sizing (returns just size, no full layout)
-            FloatSize measuredSize = layoutComputer.measureChildSize(
-                nodeId,
-                knownDimensions,
-                innerNodeSize,
-                new TaffySize<>(widthAvail, heightAvail),
-                SizingMode.INHERENT_SIZE,
-                TaffyLine.FALSE
-            );
-
-            return measuredSize.width + marginAxisSums.width;
-        }
-
-        /**
-         * Compute max content contribution for width axis.
-         * <p>
-         * This method returns the contribution INCLUDING margin, matching the
-         * original behavior expected by callers in track sizing.
-         */
-        private float computeMaxContentContributionWidth(
-            LayoutComputer layoutComputer,
-            FloatSize availableSpace,
-            FloatSize innerNodeSize) {
-            FloatSize marginAxisSums = getMarginAxisSumsWithBaselineShims(innerNodeSize.width);
-
-            // If explicit width is set, use it
-            if (!Float.isNaN(size.width)) {
-                return size.width + marginAxisSums.width;
-            }
-
-            FloatSize knownDimensions = computeKnownDimensions(availableSpace, innerNodeSize);
-
-            // Build available space for measurement - match Rust's available_space.map() logic
-            // Both axes: Some(size) -> Definite(size), None -> MaxContent
-            AvailableSpace widthAvail = !Float.isNaN(availableSpace.width)
-                                        ? AvailableSpace.definite(availableSpace.width)
-                                        : AvailableSpace.maxContent();
-            AvailableSpace heightAvail = !Float.isNaN(availableSpace.height)
-                                         ? AvailableSpace.definite(availableSpace.height)
-                                         : AvailableSpace.maxContent();
-
-            FloatSize measuredSize = layoutComputer.measureChildSize(
-                nodeId,
-                knownDimensions,
-                innerNodeSize,
-                new TaffySize<>(widthAvail, heightAvail),
-                SizingMode.INHERENT_SIZE,
-                TaffyLine.FALSE
-            );
-
-            return measuredSize.width + marginAxisSums.width;
-        }
-
-        /**
-         * Compute max content contribution for height axis.
-         * <p>
-         * This method returns the contribution INCLUDING margin, matching the
-         * original behavior expected by callers in track sizing.
-         */
-        private float computeMaxContentContributionHeight(
-            LayoutComputer layoutComputer,
-            FloatSize availableSpace,
-            FloatSize innerNodeSize) {
-            FloatSize marginAxisSums = getMarginAxisSumsWithBaselineShims(innerNodeSize.width);
-
-            // If explicit height is set, use it
-            if (!Float.isNaN(size.height)) {
-                return size.height + marginAxisSums.height;
-            }
-
-            FloatSize knownDimensions = computeKnownDimensions(availableSpace, innerNodeSize);
-
-            // Build available space for measurement - match Rust's available_space.map() logic
-            // Both axes: Some(size) -> Definite(size), None -> MaxContent
-            AvailableSpace widthAvail = !Float.isNaN(availableSpace.width)
-                                        ? AvailableSpace.definite(availableSpace.width)
-                                        : AvailableSpace.maxContent();
-            AvailableSpace heightAvail = !Float.isNaN(availableSpace.height)
-                                         ? AvailableSpace.definite(availableSpace.height)
-                                         : AvailableSpace.maxContent();
-
-            FloatSize measuredSize = layoutComputer.measureChildSize(
-                nodeId,
-                knownDimensions,
-                innerNodeSize,
-                new TaffySize<>(widthAvail, heightAvail),
-                SizingMode.INHERENT_SIZE,
-                TaffyLine.FALSE
-            );
-
-            return measuredSize.height + marginAxisSums.height;
-        }
-
-        /**
-         * Compute known dimensions for sizing, applying stretch alignment and aspect ratio.
-         * This is similar to Rust's GridItem::known_dimensions method.
-         */
-        private FloatSize computeKnownDimensions(FloatSize gridAreaSize, FloatSize innerNodeSize) {
-            FloatSize margins = getMarginAxisSumsWithBaselineShims(innerNodeSize.width);
-
-            // Note: item.size, item.minSize, item.maxSize already include boxSizingAdj from generateGridItems.
-            // So we should NOT add boxSizingAdj again here.
-            // Just use them directly with aspect ratio applied.
-            FloatSize inherentSize = maybeApplyAspectRatio(size, aspectRatio);
-            // DO NOT add boxSizingAdj - it's already included in `size`!
-
-            FloatSize minSizeResolved = maybeApplyAspectRatio(minSize, aspectRatio);
-            // DO NOT add boxSizingAdj - it's already included in `minSize`!
-
-            FloatSize maxSizeResolved = maybeApplyAspectRatio(maxSize, aspectRatio);
-            // DO NOT add boxSizingAdj - it's already included in `maxSize`!
-
-            // Grid area minus margins
-            FloatSize gridAreaMinusMargins = new FloatSize(
-                !Float.isNaN(gridAreaSize.width) ? gridAreaSize.width - margins.width : NaN,
-                !Float.isNaN(gridAreaSize.height) ? gridAreaSize.height - margins.height : NaN
-            );
-
-            // Apply stretch alignment for width
-            float width = inherentSize.width;
-            if (Float.isNaN(width)) {
-                // Check if we should stretch
-                boolean leftMarginAuto = rawMargin != null && rawMargin.left != null && rawMargin.left.isAuto();
-                boolean rightMarginAuto = rawMargin != null && rawMargin.right != null && rawMargin.right.isAuto();
-                if (!leftMarginAuto && !rightMarginAuto && justifySelf == AlignItems.STRETCH) {
-                    width = gridAreaMinusMargins.width;
-                }
-            }
-
-            // Reapply aspect ratio after width adjustment
-            FloatSize sizeWithWidth = maybeApplyAspectRatio(new FloatSize(width, inherentSize.height), aspectRatio);
-            width = sizeWithWidth.width;
-            float height = sizeWithWidth.height;
-
-            // Apply stretch alignment for height
-            // Per CSS Grid spec: If item has aspectRatio and no explicit height, 
-            // vertical alignment defaults to START (not STRETCH).
-            boolean shouldStretchHeight = (alignSelf == AlignItems.STRETCH);
-            if (aspectRatio != null && !Float.isNaN(aspectRatio) && Float.isNaN(inherentSize.height)) {
-                // When aspectRatio is set and height is not explicit, default is START not STRETCH
-                shouldStretchHeight = false;
-            }
-
-            if (Float.isNaN(height) && shouldStretchHeight) {
-                boolean topMarginAuto = rawMargin != null && rawMargin.top != null && rawMargin.top.isAuto();
-                boolean bottomMarginAuto = rawMargin != null && rawMargin.bottom != null && rawMargin.bottom.isAuto();
-                if (!topMarginAuto && !bottomMarginAuto) {
-                    height = gridAreaMinusMargins.height;
-                }
-            }
-
-            // Reapply aspect ratio after height adjustment
-            FloatSize finalSize = maybeApplyAspectRatio(new FloatSize(width, height), aspectRatio);
-
-            // Clamp by min/max
-            return maybeClamp(finalSize, minSizeResolved, maxSizeResolved);
-        }
-
+    private static int clampOzLine(long line) {
+        if (line < MIN_OZ_LINE) return MIN_OZ_LINE;
+        if (line > MAX_OZ_LINE) return MAX_OZ_LINE;
+        return (int) line;
     }
 
-    private static float capCompressibleReplacedMinimumContributionWidth(GridItem item, float currentWithMargin, float marginWidth) {
-        if (item == null || !item.isCompressibleReplaced) return currentWithMargin;
-
-        // Border+padding minimum (outer size can't be smaller than this)
-        float paddingBorderWidth = (item.padding != null ? item.padding.left + item.padding.right : 0f)
-                                   + (item.border != null ? item.border.left + item.border.right : 0f);
-
-        float preferred = resolveReplacedCapValueWidth(item.rawSize, item.boxSizing, paddingBorderWidth);
-        float max = resolveReplacedCapValueWidth(item.rawMaxSize, item.boxSizing, paddingBorderWidth);
-
-        float capped = currentWithMargin;
-        if (!Float.isNaN(preferred)) capped = Math.min(capped, preferred + marginWidth);
-        if (!Float.isNaN(max)) capped = Math.min(capped, max + marginWidth);
-
-        // Keep consistent with min padding/border invariants
-        float minPossible = paddingBorderWidth + marginWidth;
-        if (capped < minPossible) capped = minPossible;
-        return capped;
+    /**
+     * Clamp a grid item span into the limited grid. A span is at least one track (a zero or negative
+     * span is invalid and is treated as 1, matching upstream's {@code Span(span).clamp(1, MAX_GRID_TRACKS)}).
+     */
+    private static int clampGridSpan(int span) {
+        if (span < 1) return 1;
+        return Math.min(span, MAX_GRID_TRACKS);
     }
 
-    private static float resolveReplacedCapValueWidth(TaffySize<TaffyDimension> rawSize, BoxSizing boxSizing, float paddingBorderWidth) {
-        if (rawSize == null || rawSize.width == null) return NaN;
-        // Resolve against 0 so that indefinite percentages are treated as definite 0 for capping purposes.
-        float v = rawSize.width.maybeResolve(0f);
-        if (Float.isNaN(v)) return NaN;
-        // If size applies to content-box, convert to border-box by adding padding+border.
-        if (boxSizing == BoxSizing.CONTENT_BOX) {
-            v += paddingBorderWidth;
-        }
-        // Ensure not smaller than padding+border.
-        return Math.max(v, paddingBorderWidth);
+    /**
+     * Saturating addition used when accumulating track counts or line numbers, so that pathological
+     * style values cannot overflow the accumulator.
+     */
+    private static int saturatingAdd(int a, int b) {
+        long sum = (long) a + (long) b;
+        if (sum > Integer.MAX_VALUE) return Integer.MAX_VALUE;
+        if (sum < Integer.MIN_VALUE) return Integer.MIN_VALUE;
+        return (int) sum;
     }
 
     /**
@@ -452,6 +341,16 @@ public class GridComputer {
             minSize, maxSize)
                                      : new FloatSize(NaN, NaN);
 
+        // Whether this container's block size was newly derived from its definite inline size
+        // through the preferred ratio. A derived block size is a *preferred* size, not a
+        // specified one: css-sizing-4's automatic minimum size still floors it by the content
+        // (the used grid rows), so the container has to be re-grown after track sizing.
+        boolean heightDerivedByAspectRatio = Float.isNaN(
+            Resolve.maybeResolveSize(style.getSize(), parentSize).height)
+            && !Float.isNaN(clampedStyleSize.height)
+            && !style.getOverflow().x.isScrollContainer()
+            && !style.getOverflow().y.isScrollContainer();
+
         // Compute styled based known dimensions
         FloatSize minMaxDefiniteSize = new FloatSize(
             (!Float.isNaN(minSize.width) && !Float.isNaN(maxSize.width) && maxSize.width <= minSize.width)
@@ -469,6 +368,11 @@ public class GridComputer {
             !Float.isNaN(styledBasedKnownDimensions.height)) {
             return LayoutOutput.fromOuterSize(styledBasedKnownDimensions);
         }
+        boolean onlyWidthIsRequested =
+            runMode == RunMode.COMPUTE_SIZE && inputs.axis() == RequestedAxis.HORIZONTAL;
+        if (onlyWidthIsRequested && !Float.isNaN(styledBasedKnownDimensions.width)) {
+            return LayoutOutput.fromOuterSize(new FloatSize(styledBasedKnownDimensions.width, 0f));
+        }
 
         // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
         // However, the axes are switched (transposed) because a node that scrolls vertically needs
@@ -478,16 +382,24 @@ public class GridComputer {
         float scrollbarGutterX = overflow.y == Overflow.SCROLL ? scrollbarWidth : 0f;  // vertical scroll needs horizontal space
         float scrollbarGutterY = overflow.x == Overflow.SCROLL ? scrollbarWidth : 0f;  // horizontal scroll needs vertical space
 
-        // Content box inset (padding + border + scrollbar gutter)
+        TaffyDirection direction = layoutComputer.resolveDirection(node);
+        boolean isRtl = direction.isRtl();
+        // The vertical scrollbar of a right-to-left container is on its left.
+        FloatRect paddingBoxInset = new FloatRect(
+            border.left + (isRtl ? scrollbarGutterX : 0f),
+            border.right + (isRtl ? 0f : scrollbarGutterX),
+            border.top,
+            border.bottom + scrollbarGutterY
+        );
         FloatRect contentBoxInset = new FloatRect(
-            padding.left + border.left,
-            padding.right + border.right + scrollbarGutterX,
-            padding.top + border.top,
-            padding.bottom + border.bottom + scrollbarGutterY
+            padding.left + paddingBoxInset.left,
+            padding.right + paddingBoxInset.right,
+            padding.top + paddingBoxInset.top,
+            padding.bottom + paddingBoxInset.bottom
         );
         FloatSize nodeInnerSize = new FloatSize(
-            TaffyMath.maybeSub(styledBasedKnownDimensions.width, contentBoxInset.left + contentBoxInset.right),
-            TaffyMath.maybeSub(styledBasedKnownDimensions.height, contentBoxInset.top + contentBoxInset.bottom)
+            Math.max(styledBasedKnownDimensions.width - contentBoxInset.left - contentBoxInset.right, 0f),
+            Math.max(styledBasedKnownDimensions.height - contentBoxInset.top - contentBoxInset.bottom, 0f)
         );
 
         // Compute available grid space for track sizing
@@ -504,6 +416,20 @@ public class GridComputer {
         //         .maybe_max(padding_border_size);
         float contentBoxInsetWidth = contentBoxInset.left + contentBoxInset.right;
         float contentBoxInsetHeight = contentBoxInset.top + contentBoxInset.bottom;
+
+        // The track sizing algorithm operates on the grid container's content box, so the min/max
+        // sizes (which are border-box sizes) have to be converted to content-box sizes before being
+        // passed to it (GR-03 / upstream #1023). Note that minSize/maxSize already include the
+        // box-sizing adjustment (padding + border for content-box styles), so subtracting the content
+        // box inset here does not double count it.
+        FloatSize innerMinSize = new FloatSize(
+            Math.max(minSize.width - contentBoxInsetWidth, 0f),
+            Math.max(minSize.height - contentBoxInsetHeight, 0f)
+        );
+        FloatSize innerMaxSize = new FloatSize(
+            Math.max(maxSize.width - contentBoxInsetWidth, 0f),
+            Math.max(maxSize.height - contentBoxInsetHeight, 0f)
+        );
 
         // First, compute constrained available space (before subtracting content box inset)
         // This clamps the available space by min/max size constraints
@@ -527,8 +453,8 @@ public class GridComputer {
 
         // Then compute available grid space by subtracting content box inset
         TaffySize<AvailableSpace> availableGridSpace = new TaffySize<>(
-            constrainedAvailableSpace.width.mapDefiniteValue(v -> v - contentBoxInsetWidth),
-            constrainedAvailableSpace.height.mapDefiniteValue(v -> v - contentBoxInsetHeight)
+            constrainedAvailableSpace.width.mapDefiniteValue(v -> Math.max(v - contentBoxInsetWidth, 0f)),
+            constrainedAvailableSpace.height.mapDefiniteValue(v -> Math.max(v - contentBoxInsetHeight, 0f))
         );
 
         // Gap
@@ -537,16 +463,32 @@ public class GridComputer {
             style.getGap().height.resolveOrZero(nodeInnerSize.height)
         );
 
-        // Expand auto-fill/auto-fit in grid templates
-        List<TrackSizingFunction> expandedColumns = getExpandedTemplateColumns(style, nodeInnerSize.width, gap.width);
-        List<TrackSizingFunction> expandedRows = getExpandedTemplateRows(style, nodeInnerSize.height, gap.height);
+        // Expand auto-fill/auto-fit in grid templates. The auto-fit container sizes are captured here
+        // (before the first track-sizing pass can update `nodeInnerSize`) so that the auto-repeat
+        // counts used by the expanded templates and by the auto-fit collapse pass are identical
+        // (GR-07 / upstream #946).
+        float autoFitContainerWidth = nodeInnerSize.width;
+        float autoFitContainerHeight = nodeInnerSize.height;
+        List<TrackSizingFunction> expandedColumns = getExpandedTemplateColumns(style, autoFitContainerWidth, gap.width);
+        List<TrackSizingFunction> expandedRows = getExpandedTemplateRows(style, autoFitContainerHeight, gap.height);
+
+        // Resolve named lines exactly once, before the grid size estimate (GR-15 / #1259), and share
+        // the resolver between the in-flow placement pass and the absolutely positioned children.
+        int columnAutoRepetitions = autoRepetitionCount(style.gridTemplateColumnsWithRepeat,
+            autoFitContainerWidth, gap.width);
+        int rowAutoRepetitions = autoRepetitionCount(style.gridTemplateRowsWithRepeat,
+            autoFitContainerHeight, gap.height);
+        NamedLineResolver namedLineResolver = createNamedLineResolver(style, expandedColumns, expandedRows,
+            columnAutoRepetitions, rowAutoRepetitions);
 
         // Generate grid items
-        List<GridItem> items = generateGridItems(node, style, nodeInnerSize);
+        List<GridItem> items = generateGridItems(node, style, nodeInnerSize, namedLineResolver);
 
         // Determine grid dimensions based on template or content
-        TrackCounts colCounts = computeColumnCounts(items, expandedColumns);
-        TrackCounts rowCounts = computeRowCounts(items, expandedRows);
+        TrackCounts colCounts = estimateTrackCounts(items, expandedColumns,
+            style.getGridTemplateAreaColumnCount(), true);
+        TrackCounts rowCounts = estimateTrackCounts(items, expandedRows,
+            style.getGridTemplateAreaRowCount(), false);
 
         // Auto-place items that don't have explicit positions
         // Note: This may expand colCounts and rowCounts as needed
@@ -556,419 +498,138 @@ public class GridComputer {
         int numColumns = colCounts.len();
         int numRows = rowCounts.len();
 
-        // Determine if items cross flexible or intrinsic tracks (for re-run optimization)
-        determineIfItemCrossesFlexibleOrIntrinsicTracks(
-            items, expandedColumns, style.getGridAutoColumns(),
-            expandedRows, style.getGridAutoRows(),
-            numColumns, numRows, colCounts, rowCounts);
+        // The per-index track sizing functions (explicit template + cycling grid-auto-*), shared by
+        // the grid-area-size estimates below and by the track sizing passes.
+        List<TrackSizingFunction> resolvedColumnTracks = resolveTrackSizingList(
+            expandedColumns, style.getGridAutoColumns(), colCounts, numColumns);
+        List<TrackSizingFunction> resolvedRowTracks = resolveTrackSizingList(
+            expandedRows, style.getGridAutoRows(), rowCounts, numRows);
 
-        // Calculate track sizes even if no items - based on template
-        FloatList columnSizes = calculateColumnSizes(style, nodeInnerSize, availableGridSpace, availableSpace, gap, numColumns, numRows, items, colCounts, expandedColumns);
+        // CSS Grid: auto-fit tracks that contain no in-flow item are collapsed (size 0, no gutter).
+        // The occupancy of a track cannot change during track sizing, so the collapse decision is
+        // made once and re-applied to the sizes after each sizing pass (GR-07 / upstream #946).
+        AutoFitCollapse columnAutoFit = computeAutoFitCollapse(numColumns, style.gridTemplateColumnsWithRepeat,
+            items, autoFitContainerWidth, gap.width, colCounts, true);
+        AutoFitCollapse rowAutoFit = computeAutoFitCollapse(numRows, style.gridTemplateRowsWithRepeat,
+            items, autoFitContainerHeight, gap.height, rowCounts, false);
 
-        // CSS Grid: Collapse empty auto-fit columns
-        // Per CSS Grid spec, auto-fit tracks that don't contain any items should be collapsed (size = 0)
-        collapseEmptyAutoFitColumns(columnSizes, style, items, nodeInnerSize, gap.width, colCounts);
-
-        // Per CSS Grid spec 11.8: Update inner_node_size.width if it was indefinite
-        // This is needed for resolving percentage values in row sizing and for re-running column sizing
-        float initialColumnSum = 0f;
-        for (float colSize : columnSizes) {
-            initialColumnSum += colSize;
-        }
-        // Also exclude gaps adjacent to collapsed (0-size) tracks
-        int nonCollapsedColumns = 0;
-        for (float colSize : columnSizes) {
-            if (colSize > 0) {
-                nonCollapsedColumns++;
-            }
-        }
-        initialColumnSum += gap.width * Math.max(0, nonCollapsedColumns - 1);
-
-        // Store whether parent was indefinite before updating
-        boolean parentWidthIndefinite = !availableGridSpace.width.isDefinite();
-
-        // If inner node width was indefinite, update it with the column sum
-        if (Float.isNaN(nodeInnerSize.width)) {
-            nodeInnerSize = new FloatSize(initialColumnSum, nodeInnerSize.height);
-
-            // Per CSS Grid spec step 7: Resolve percentage track base sizes
-            // In the case of an indefinitely sized container, percentage gap resolves to zero during initial sizing
-            // and needs to be re-resolved based on the content-sized content box of the container
-            // Re-compute gap if it uses percentages (for use in positioning, NOT for container sizing)
-            if (style.getGap().width.isPercent()) {
-                float newGapWidth = style.getGap().width.resolveOrZero(nodeInnerSize.width);
-                gap = new FloatSize(newGapWidth, gap.height);
-                // Note: initialColumnSum is NOT recalculated - container size uses the initial value
-                // The new gap is used for child positioning
-            }
-        }
-
-        // CSS Grid spec Step 7: Re-resolve percentage column base sizes
-        // Percentage tracks that were treated as auto during initial sizing need to be clamped to their resolved sizes
-        // This is CRITICAL for minmax(auto, percent) where the track was sized to content, but needs to be clamped to percent
-        if (parentWidthIndefinite) {
-            // Resolve percentage column sizing functions against the now-known container width
-            for (int i = 0; i < columnSizes.size() && i < expandedColumns.size(); i++) {
-                TrackSizingFunction track = expandedColumns.get(i);
-                if (track != null && track.isMinmax()) {
-                    // Get min and max sizing functions
-                    TrackSizingFunction minF = track.getMinFunc();
-                    TrackSizingFunction maxF = track.getMaxFunc();
-
-                    // Resolve percentage values from min/max
-                    float resolvedMin = NaN;
-                    float resolvedMax = NaN;
-
-                    if (minF != null && minF.isFixed() && minF.getFixedValue() != null && minF.getFixedValue().isPercent()) {
-                        resolvedMin = minF.getFixedValue().resolveOrZero(nodeInnerSize.width);
-                    }
-                    if (maxF != null && maxF.isFixed() && maxF.getFixedValue() != null && maxF.getFixedValue().isPercent()) {
-                        resolvedMax = maxF.getFixedValue().resolveOrZero(nodeInnerSize.width);
-                    }
-
-                    // Clamp base_size to [min, max] as in Rust's maybe_clamp
-                    if (!Float.isNaN(resolvedMin) || !Float.isNaN(resolvedMax)) {
-                        float newSize = columnSizes.getFloat(i);
-                        if (!Float.isNaN(resolvedMin)) {
-                            newSize = Math.max(newSize, resolvedMin);
-                        }
-                        if (!Float.isNaN(resolvedMax)) {
-                            newSize = Math.min(newSize, resolvedMax);
-                        }
-                        columnSizes.set(i, newSize);
-                    }
-                } else if (track != null && track.isFixed() && track.getFixedValue() != null && track.getFixedValue().isPercent()) {
-                    // Simple fixed percentage track
-                    float resolvedSize = track.getFixedValue().resolveOrZero(nodeInnerSize.width);
-                    float currentSize = columnSizes.getFloat(i);
-                    // Clamp to the resolved percentage value
-                    float newSize = Math.max(resolvedSize, Math.min(currentSize, resolvedSize));
-                    columnSizes.set(i, newSize);
-                }
-            }
-        }
-
-        // Clear item available_space_cache after initial column sizing (Rust: items.iter_mut().for_each(|item| item.available_space_cache = None))
+        AxisGeometry columnGeometry = AxisGeometry.of(columnAutoFit.collapsed(), columnAutoFit.autoFitIsLast());
+        AxisGeometry rowGeometry = AxisGeometry.of(rowAutoFit.collapsed(), rowAutoFit.autoFitIsLast());
+        GridTrack[] columns = createTracks(resolvedColumnTracks, columnGeometry, style.getGap().width);
+        GridTrack[] rows = createTracks(resolvedRowTracks, rowGeometry, style.getGap().height);
         for (GridItem item : items) {
-            item.availableSpaceCache = null;
+            item.resolveTracks(colCounts, rowCounts, columns, rows);
         }
 
-        // Resolve baseline-aligned item baselines before row sizing (CSS Grid 11.5.1)
-        resolveItemBaselines(items, nodeInnerSize);
+        GridTrackSizing trackSizing = new GridTrackSizing(layoutComputer, items, columns, rows,
+            gridTrackAlignment(style.justifyContent), gridTrackAlignment(style.getAlignContent()),
+            innerMinSize, innerMaxSize, availableGridSpace, nodeInnerSize);
+        boolean widthIsIndefinite = Float.isNaN(nodeInnerSize.width);
+        boolean heightIsIndefinite = Float.isNaN(nodeInnerSize.height);
 
-        FloatList rowSizes = calculateRowSizes(style, nodeInnerSize, availableGridSpace, gap, numRows, items, columnSizes, colCounts, rowCounts, expandedRows);
+        trackSizing.sizeTracks(true, false);
+        float contentWidth = GridTrackSizing.sizeOf(columns);
+        if (widthIsIndefinite) trackSizing.setContainerSize(new FloatSize(contentWidth, nodeInnerSize.height));
 
-        // Calculate initial row sum (like Rust's initial_row_sum)
-        float initialRowSum = 0f;
-        for (float rowSize : rowSizes) {
-            initialRowSum += rowSize;
-        }
-        initialRowSum += gap.height * Math.max(0, rowSizes.size() - 1);
-
-        // Per CSS Grid spec 11.8: Update inner_node_size.height if it was indefinite
-        boolean parentHeightIndefinite = !availableGridSpace.height.isDefinite();
-        if (Float.isNaN(nodeInnerSize.height)) {
-            nodeInnerSize = new FloatSize(nodeInnerSize.width, initialRowSum);
-
-            // Per CSS Grid spec step 7: Resolve percentage row base sizes and gap
-            // In the case of an indefinitely sized container, percentage gap resolves to zero during initial sizing
-            if (style.getGap().height.isPercent()) {
-                float newGapHeight = style.getGap().height.resolveOrZero(nodeInnerSize.height);
-                gap = new FloatSize(gap.width, newGapHeight);
-            }
+        // Sizing the rows measures the height of every item.
+        if (onlyWidthIsRequested) {
+            return LayoutOutput.fromOuterSize(new FloatSize(
+                containerExtent(NaN, contentWidth + contentBoxInsetWidth, minSize.width, maxSize.width,
+                    paddingBorderSize.width),
+                0f));
         }
 
-        // CSS Grid spec step 7: Re-resolve percentage row base sizes
-        // Percentage tracks that were treated as auto during initial sizing need to be clamped to their resolved sizes
-        if (parentHeightIndefinite) {
-            // Check if any row has percentage sizing that needs re-resolution
-            for (int i = 0; i < rowSizes.size() && i < expandedRows.size(); i++) {
-                TrackSizingFunction track = expandedRows.get(i);
-                if (track != null && track.isFixed() && track.getFixedValue() != null && track.getFixedValue().isPercent()) {
-                    float resolvedMin = track.getFixedValue().resolveOrZero(nodeInnerSize.height);
-                    float resolvedMax = track.getFixedValue().resolveOrZero(nodeInnerSize.height);
-                    float currentSize = rowSizes.getFloat(i);
-                    // Clamp base_size to [min, max] as in Rust's maybe_clamp
-                    float newSize = Math.max(resolvedMin, Math.min(currentSize, resolvedMax));
-                    rowSizes.set(i, newSize);
-                }
-            }
+        trackSizing.sizeTracks(false, true);
+        float contentHeight = GridTrackSizing.sizeOf(rows);
+
+        float containerWidth = containerExtent(styledBasedKnownDimensions.width, contentWidth + contentBoxInsetWidth,
+            minSize.width, maxSize.width, paddingBorderSize.width);
+        // A block size transferred through the aspect ratio is a preferred size, so the content floors it
+        // (WPT grid-aspect-ratio-039), up to an explicit maximum (grid-aspect-ratio-042).
+        float specifiedHeight = heightDerivedByAspectRatio
+                                ? Math.max(styledBasedKnownDimensions.height, contentHeight + contentBoxInsetHeight)
+                                : styledBasedKnownDimensions.height;
+        float containerHeight = containerExtent(specifiedHeight, contentHeight + contentBoxInsetHeight,
+            minSize.height, maxSize.height, paddingBorderSize.height);
+
+        // A measurement only needs the container's size. The passes below write the layouts of the children.
+        if (runMode == RunMode.COMPUTE_SIZE) {
+            return LayoutOutput.fromOuterSize(new FloatSize(containerWidth, containerHeight));
         }
 
-        // === Rust-style Re-run Logic (CSS Grid spec 11.8) ===
-        // Column sizing must be re-run (once) if:
-        //   - The grid container's width was initially indefinite and there are any columns with percentage track sizing functions
-        //   - Any grid item crossing an intrinsically sized track's min content contribution width has changed
+        // Percentages resolve against the container now that its size is known, so its tracks are sized again if
+        // that changes them.
+        nodeInnerSize = new FloatSize(
+            Math.max(0f, containerWidth - contentBoxInsetWidth),
+            Math.max(0f, containerHeight - contentBoxInsetHeight));
+        trackSizing.setContainerSize(nodeInnerSize);
+        boolean hasPercentageColumn = GridTrackSizing.usesPercentage(columns);
+        boolean hasPercentageRow = GridTrackSizing.usesPercentage(rows);
 
-        boolean rerunColumnSizing;
-        boolean hasPercentageColumn = expandedColumns.stream().anyMatch(TrackSizingFunction::usesPercentage);
-        boolean hasPercentageGutter = style.getGap().width.isPercent();
-        rerunColumnSizing = parentWidthIndefinite && (hasPercentageColumn || hasPercentageGutter);
-
-        final FloatSize finalNodeInnerSize = nodeInnerSize;
-        final FloatList finalRowSizes = rowSizes;
-        final FloatSize finalGap = gap;
-
-        if (!rerunColumnSizing) {
-            // Check if any item crossing an intrinsic column has changed its min_content_contribution
-            // This mirrors Rust's approach: compute new contribution and compare with cached value
-            // CRITICAL: Only trigger re-run if the cached value EXISTS and has changed.
-            // If cache is empty, the item wasn't used in initial track sizing, so skip it.
-            boolean minContentContributionChanged = false;
-            for (GridItem item : items) {
-                if (!item.crossesIntrinsicColumn) continue;
-
-                // If no cached contribution from initial track sizing, skip this item
-                // This is critical for performance - avoids triggering recursive measureChildSize
-                if (item.minContentContributionWidth == null) {
-                    continue;
-                }
-
-                // Compute available_space based on known row sizes (like Rust's item.available_space())
-                float itemHeight = computeItemAvailableHeight(item, finalRowSizes, finalGap);
-                FloatSize itemAvailSpace = new FloatSize(NaN, itemHeight);
-
-                // Check if available space actually changed
-                boolean availSpaceChanged = item.availableSpaceCache == null ||
-                                            !floatEquals(item.availableSpaceCache.height, itemHeight);
-
-                if (!availSpaceChanged) {
-                    // Available space didn't change, contribution won't change either
-                    continue;
-                }
-
-                // Compute new min_content_contribution (non-cached version)
-                FloatSize marginAxisSums = item.getMarginAxisSumsWithBaselineShims(finalNodeInnerSize.width);
-                float newMinContentContribution;
-                if (!Float.isNaN(item.size.width)) {
-                    newMinContentContribution = item.size.width + marginAxisSums.width;
-                } else {
-                    FloatSize itemKnownDims = item.computeKnownDimensions(itemAvailSpace, finalNodeInnerSize);
-                    FloatSize measuredSize = layoutComputer.measureChildSize(
-                        item.nodeId,
-                        itemKnownDims,
-                        finalNodeInnerSize,
-                        new TaffySize<>(AvailableSpace.minContent(),
-                            !Float.isNaN(itemHeight) ? AvailableSpace.definite(itemHeight) : AvailableSpace.minContent()),
-                        SizingMode.INHERENT_SIZE,
-                        TaffyLine.FALSE
-                    );
-                    newMinContentContribution = measuredSize.width + marginAxisSums.width;
-                }
-
-                // Compare with cached value
-                boolean hasChanged = Math.abs(newMinContentContribution - item.minContentContributionWidth) > 0.001f;
-
-                // Update cache
-                item.availableSpaceCache = itemAvailSpace;
-                item.minContentContributionWidth = newMinContentContribution;
-                item.maxContentContributionWidth = null;
-                item.minimumContributionWidth = null;
-
-                if (hasChanged) {
-                    minContentContributionChanged = true;
-                }
-            }
-            rerunColumnSizing = minContentContributionChanged;
-        } else {
-            // Clear intrinsic width caches since we're definitely re-running due to percentage tracks
-            for (GridItem item : items) {
-                item.availableSpaceCache = null;
-                item.minContentContributionWidth = null;
-                item.maxContentContributionWidth = null;
-                item.minimumContributionWidth = null;
-            }
-        }
-
+        boolean columnContributionsChanged = false;
+        boolean rerunColumnSizing = widthIsIndefinite && hasPercentageColumn;
         if (rerunColumnSizing) {
-            // Re-run column sizing with known row sizes
-            columnSizes = calculateColumnSizesWithRowSizes(style, nodeInnerSize, availableGridSpace, availableSpace, gap,
-                numColumns, numRows, items, colCounts, expandedColumns, finalRowSizes);
-            // Re-apply auto-fit collapse after re-run
-            collapseEmptyAutoFitColumns(columnSizes, style, items, nodeInnerSize, gap.width, colCounts);
+            trackSizing.clearContributions(true);
+        } else {
+            columnContributionsChanged = trackSizing.updateContributions(true);
+            rerunColumnSizing = columnContributionsChanged;
+        }
 
-            // Row sizing must be re-run (once) if:
-            //   - The grid container's height was initially indefinite and there are any rows with percentage track sizing functions
-            //   - Any grid item crossing an intrinsically sized track's min content contribution height has changed
-
-            boolean rerunRowSizing;
-            boolean hasPercentageRow = expandedRows.stream().anyMatch(TrackSizingFunction::usesPercentage);
-            boolean hasPercentageRowGutter = style.getGap().height.isPercent();
-            rerunRowSizing = parentHeightIndefinite && (hasPercentageRow || hasPercentageRowGutter);
-
-            final FloatList finalColumnSizes = columnSizes;
-
+        boolean rowContributionsChanged = false;
+        boolean rerunRowSizing = heightIsIndefinite && hasPercentageRow;
+        if (rerunRowSizing) trackSizing.clearContributions(false);
+        if (rerunColumnSizing) {
+            trackSizing.sizeTracks(true, true);
             if (!rerunRowSizing) {
-                // Check if any item crossing an intrinsic row has changed its min_content_contribution
-                // CRITICAL: Only trigger re-run if cached value EXISTS and has changed
-                boolean minContentContributionChanged = false;
-                for (GridItem item : items) {
-                    if (!item.crossesIntrinsicRow) continue;
-
-                    // If no cached contribution from initial track sizing, skip this item
-                    if (item.minContentContributionHeight == null) {
-                        continue;
-                    }
-
-                    // Compute available_space based on known column sizes
-                    float itemWidth = computeItemAvailableWidth(item, finalColumnSizes, finalGap);
-                    FloatSize itemAvailSpace = new FloatSize(itemWidth, NaN);
-
-                    // Check if available space actually changed
-                    boolean availSpaceChanged = item.availableSpaceCache == null ||
-                                                !floatEquals(item.availableSpaceCache.width, itemWidth);
-
-                    if (!availSpaceChanged) {
-                        continue;
-                    }
-
-                    // Compute new min_content_contribution for height
-                    FloatSize marginAxisSums = item.getMarginAxisSumsWithBaselineShims(finalNodeInnerSize.width);
-                    float newMinContentContribution;
-                    if (!Float.isNaN(item.size.height)) {
-                        newMinContentContribution = item.size.height + marginAxisSums.height;
-                    } else {
-                        FloatSize itemKnownDims = item.computeKnownDimensions(itemAvailSpace, finalNodeInnerSize);
-                        FloatSize measuredSize = layoutComputer.measureChildSize(
-                            item.nodeId,
-                            itemKnownDims,
-                            finalNodeInnerSize,
-                            new TaffySize<>(!Float.isNaN(itemWidth) ? AvailableSpace.definite(itemWidth) : AvailableSpace.minContent(),
-                                AvailableSpace.minContent()),
-                            SizingMode.INHERENT_SIZE,
-                            TaffyLine.FALSE
-                        );
-                        newMinContentContribution = measuredSize.height + marginAxisSums.height;
-                    }
-
-                    // Compare with cached value
-                    boolean hasChanged = Math.abs(newMinContentContribution - item.minContentContributionHeight) > 0.001f;
-
-                    // Update cache
-                    item.availableSpaceCache = itemAvailSpace;
-                    item.minContentContributionHeight = newMinContentContribution;
-                    item.maxContentContributionHeight = null;
-                    item.minimumContributionHeight = null;
-
-                    if (hasChanged) {
-                        minContentContributionChanged = true;
-                    }
-                }
-                rerunRowSizing = minContentContributionChanged;
-            } else {
-                // Clear intrinsic height caches
-                for (GridItem item : items) {
-                    item.availableSpaceCache = null;
-                    item.minContentContributionHeight = null;
-                    item.maxContentContributionHeight = null;
-                    item.minimumContributionHeight = null;
-                }
-            }
-
-            if (rerunRowSizing) {
-                // Re-run row sizing with known column sizes
-                rowSizes = calculateRowSizes(style, nodeInnerSize, availableGridSpace, gap, numRows,
-                    items, columnSizes, colCounts, rowCounts, expandedRows);
+                rowContributionsChanged = trackSizing.updateContributions(false);
+                rerunRowSizing = rowContributionsChanged;
             }
         }
+        if (rerunRowSizing) trackSizing.sizeTracks(false, true);
 
-        // Calculate container size based on tracks
-        // IMPORTANT: Use initialColumnSum for container size calculation (per CSS Grid spec)
-        // This ensures that max-content sizing returns the initial (unrestricted) size,
-        // while columnSizes (potentially re-run) is used for child positioning
-        float contentWidth = initialColumnSum;
-
-        // IMPORTANT: Use initialRowSum for container size calculation (per CSS Grid spec)
-        float contentHeight = initialRowSum;
-
-        // If no items, return container size based on template
-        if (items.isEmpty()) {
-            float containerWidth = !Float.isNaN(styledBasedKnownDimensions.width)
-                                   ? styledBasedKnownDimensions.width
-                                   : contentWidth + contentBoxInset.left + contentBoxInset.right;
-            float containerHeight = !Float.isNaN(styledBasedKnownDimensions.height)
-                                    ? styledBasedKnownDimensions.height
-                                    : contentHeight + contentBoxInset.top + contentBoxInset.bottom;
-
-            containerWidth = TaffyMath.clamp(containerWidth, minSize.width, maxSize.width);
-            containerHeight = TaffyMath.clamp(containerHeight, minSize.height, maxSize.height);
-            containerWidth = Math.max(containerWidth, paddingBorderSize.width);
-            containerHeight = Math.max(containerHeight, paddingBorderSize.height);
-
-            FloatSize containerSize = new FloatSize(containerWidth, containerHeight);
-
-            // Calculate track offsets for absolute positioned children
-            // Track offsets start from padding+border edge (content box)
-            FloatList colOffsets = calculateTrackOffsets(columnSizes, gap.width, padding.left + border.left);
-            FloatList rowOffsets = calculateTrackOffsets(rowSizes, gap.height, padding.top + border.top);
-
-            // Get direction for RTL support (resolve INHERIT)
-            boolean isRtlEmpty = layoutComputer.resolveDirection(node) == TaffyDirection.RTL;
-
-            // Layout absolutely positioned children even if no regular items
-            layoutAbsoluteChildren(node, containerSize, border, scrollbarGutterX, scrollbarGutterY, colCounts, rowCounts, colOffsets, rowOffsets, isRtlEmpty);
-
-            // Layout hidden children (display: none)
-            List<NodeId> children = tree.getChildren(node);
-            for (int order = 0; order < children.size(); order++) {
-                NodeId child = children.get(order);
-                if (tree.getStyle(child).getBoxGenerationMode() == BoxGenerationMode.NONE) {
-                    tree.setUnroundedLayout(child, Layout.withOrder(order));
-                    layoutComputer.performChildLayout(
-                        child,
-                        FloatSize.none(),
-                        FloatSize.none(),
-                        TaffySize.maxContent(),
-                        SizingMode.INHERENT_SIZE,
-                        TaffyLine.FALSE
-                    );
-                }
-            }
-
-            FloatSize contentSize = computeContentSizeFromChildren(node);
-            return LayoutOutput.fromSizesAndBaselines(containerSize, contentSize, new FloatPoint(NaN, NaN));
+        // The container keeps the size that its percentages were resolved against, but it follows its content
+        // otherwise.
+        if (columnContributionsChanged && !hasPercentageColumn) {
+            contentWidth = GridTrackSizing.sizeOf(columns);
+            containerWidth = containerExtent(styledBasedKnownDimensions.width, contentWidth + contentBoxInsetWidth,
+                minSize.width, maxSize.width, paddingBorderSize.width);
         }
-
-        // Calculate track offsets for absolute positioned children
-        // Track offsets start from padding+border edge (content box)
-        FloatList columnOffsets = calculateTrackOffsets(columnSizes, gap.width, padding.left + border.left);
-        FloatList rowOffsets = calculateTrackOffsets(rowSizes, gap.height, padding.top + border.top);
-
-        // Get direction for RTL/LTR support (resolve INHERIT)
-        TaffyDirection direction = layoutComputer.resolveDirection(node);
-        boolean isRtl = direction == TaffyDirection.RTL;
-
-        // Place items and calculate final positions
-        placeItems(items, columnSizes, rowSizes, gap, contentBoxInset, nodeInnerSize, style, colCounts, rowCounts, isRtl);
-
-        float containerWidth = !Float.isNaN(styledBasedKnownDimensions.width)
-                               ? styledBasedKnownDimensions.width
-                               : contentWidth + contentBoxInset.left + contentBoxInset.right;
-        float containerHeight = !Float.isNaN(styledBasedKnownDimensions.height)
-                                ? styledBasedKnownDimensions.height
-                                : contentHeight + contentBoxInset.top + contentBoxInset.bottom;
-
-        // Apply min/max
-        containerWidth = TaffyMath.clamp(containerWidth, minSize.width, maxSize.width);
-        containerHeight = TaffyMath.clamp(containerHeight, minSize.height, maxSize.height);
-
-        // Ensure at least padding/border size
-        containerWidth = Math.max(containerWidth, paddingBorderSize.width);
-        containerHeight = Math.max(containerHeight, paddingBorderSize.height);
-
+        if (rowContributionsChanged && !hasPercentageRow) {
+            contentHeight = GridTrackSizing.sizeOf(rows);
+            containerHeight = containerExtent(specifiedHeight, contentHeight + contentBoxInsetHeight,
+                minSize.height, maxSize.height, paddingBorderSize.height);
+        }
+        nodeInnerSize = new FloatSize(
+            Math.max(0f, containerWidth - contentBoxInsetWidth),
+            Math.max(0f, containerHeight - contentBoxInsetHeight));
         FloatSize containerSize = new FloatSize(containerWidth, containerHeight);
 
-        if (runMode == RunMode.COMPUTE_SIZE) {
-            return LayoutOutput.fromOuterSize(containerSize);
-        }
+        // A scrollbar that is wider than the container only shifts the tracks by the part that fits.
+        float scrollbarOverhang = Math.max(0f, scrollbarGutterX - Math.max(0f, containerWidth - paddingBorderSize.width));
+        GridAxisLines columnLines = new GridAxisLines(columns, columnGeometry, gridTrackAlignment(style.justifyContent),
+            contentBoxInset.left - (isRtl ? scrollbarOverhang : 0f), nodeInnerSize.width, isRtl);
+        GridAxisLines rowLines = new GridAxisLines(rows, rowGeometry,
+            gridTrackAlignment(style.getAlignContent()), contentBoxInset.top, nodeInnerSize.height, false);
+        tree.setDetailedGridInfo(node, buildDetailedGridInfo(namedLineResolver, colCounts, rowCounts,
+            columnLines, rowLines, items));
 
-        // Perform final layout
-        performFinalLayout(items);
+        FloatRect paddingBox = new FloatRect(
+            paddingBoxInset.left, containerWidth - paddingBoxInset.right,
+            paddingBoxInset.top, containerHeight - paddingBoxInset.bottom);
+        FloatSize clientSize = new FloatSize(
+            Math.max(0f, paddingBox.right - paddingBox.left),
+            Math.max(0f, paddingBox.bottom - paddingBox.top));
+        boolean isScrollContainer = ScrollableOverflowUtil.isScrollContainer(overflow);
 
-        // Layout absolutely positioned children
-        layoutAbsoluteChildren(node, containerSize, border, scrollbarGutterX, scrollbarGutterY, colCounts, rowCounts, columnOffsets, rowOffsets, isRtl);
+        FloatRect overflowRect = placeItems(items, style, direction, colCounts, rowCounts, columnLines, rowLines,
+            new FloatPoint(paddingBox.left, paddingBox.top),
+            new ScrollableOverflowUtil.Container(isScrollContainer, clientSize, isRtl, false, padding));
+        overflowRect = ScrollableOverflowUtil.union(overflowRect,
+            containerPaddingOverflowRect(clientSize, padding, isRtl, isScrollContainer));
+        overflowRect = ScrollableOverflowUtil.union(overflowRect,
+            layoutAbsoluteChildren(node, style, direction, paddingBox, colCounts, rowCounts, columnLines, rowLines,
+                namedLineResolver));
 
-        // Layout hidden children (display: none)
         List<NodeId> children = tree.getChildren(node);
         for (int order = 0; order < children.size(); order++) {
             NodeId child = children.get(order);
@@ -985,15 +646,180 @@ public class GridComputer {
             }
         }
 
-        // Calculate container baseline
-        float containerBaseline = calculateContainerBaseline(items);
+        return layoutOutput(
+            new FloatSize(containerWidth, containerHeight),
+            computeContentSizeFromChildren(node),
+            ScrollableOverflowUtil.finalizeScrollableOverflow(
+                overflowRect, clientSize, isRtl, false, isScrollContainer),
+            new FloatPoint(NaN, calculateContainerBaseline(items)));
+    }
 
-        FloatSize contentSize = computeContentSizeFromChildren(node);
+    /** Interleaves the tracks of an axis with their gutters, see {@link GridTrack}. */
+    private static GridTrack[] createTracks(List<TrackSizingFunction> trackList, AxisGeometry geometry,
+                                            LengthPercentage gap) {
+        GridTrack[] tracks = new GridTrack[2 * trackList.size() + 1];
+        tracks[0] = GridTrack.collapsed();
+        TrackSizingFunction gutter = TrackSizingFunction.fixed(gap);
+        for (int i = 0; i < trackList.size(); i++) {
+            tracks[2 * i + 1] = geometry.isCollapsed(i) ? GridTrack.collapsed() : GridTrack.of(trackList.get(i));
+            tracks[2 * i + 2] = geometry.hasGapAfter(i) ? GridTrack.of(gutter) : GridTrack.collapsed();
+        }
+        return tracks;
+    }
 
-        return LayoutOutput.fromSizesAndBaselines(
-            containerSize,
+    /** The size of the container's border box in an axis, with the given size if it is not NaN. */
+    private static float containerExtent(float specifiedSize, float contentSize, float minSize, float maxSize,
+                                         float paddingBorder) {
+        float size = Float.isNaN(specifiedSize) ? contentSize : specifiedSize;
+        return Math.max(TaffyMath.clamp(size, minSize, maxSize), paddingBorder);
+    }
+
+    /** The alignment of the tracks if it is not specified is {@code normal}, which is {@code stretch} for a grid. */
+    private static AlignContent gridTrackAlignment(AlignContent alignment) {
+        return alignment == null || alignment == AlignContent.AUTO || alignment == AlignContent.NORMAL
+               ? AlignContent.STRETCH
+               : alignment;
+    }
+
+    /**
+     * Build the detailed grid information recorded for a grid container after its tracks and
+     * item placements have been resolved.
+     *
+     * <p>This is GR-18's additive detail view: it only reads the values the layout algorithm has
+     * already computed (the {@link GridAxisLines} of each axis, the {@link TrackCounts} and the
+     * placed {@link GridItem}s) and never changes a layout number. The named-line table comes from
+     * the one {@link NamedLineResolver} instance the grid pass already built, so explicit
+     * {@code repeat()} line names and the #1185 exclusion of implicit area names stay in a single
+     * place. Item areas use the full-grid 1-based line numbers: the OriginZero placement index
+     * plus the axis' negative implicit track count plus one (upstream #1134).</p>
+     */
+    private static DetailedGridInfo buildDetailedGridInfo(NamedLineResolver namedLineResolver,
+                                                          TrackCounts colCounts, TrackCounts rowCounts,
+                                                          GridAxisLines columnLines, GridAxisLines rowLines,
+                                                          List<GridItem> items) {
+        return new DetailedGridInfo(
+            buildTracksInfo(rowCounts, rowLines, namedLineResolver.getRowLineNameGroups(),
+                namedLineResolver.getRowLineNames()),
+            buildTracksInfo(colCounts, columnLines, namedLineResolver.getColumnLineNameGroups(),
+                namedLineResolver.getColumnLineNames()),
+            buildItemAreas(items, colCounts, rowCounts),
+            buildGridAreas(namedLineResolver));
+    }
+
+    /**
+     * Build one axis' resolved tracks. Track positions are physical (the RTL conversion happens in
+     * {@link GridAxisLines#trackStart(int)}), while the list itself stays in logical order. An axis
+     * with no non-collapsed track (zero tracks, or every track collapsed by auto-fit) records the
+     * position of its single grid line instead (upstream #1167).
+     */
+    private static DetailedGridInfo.Tracks buildTracksInfo(TrackCounts counts, GridAxisLines lines,
+                                                           List<List<String>> lineNameGroups,
+                                                           Map<String, List<Integer>> lineNames) {
+        int trackCount = lines.trackCount();
+        List<GridTrackInfo> tracks = new ArrayList<>(trackCount);
+        for (int i = 0; i < trackCount; i++) {
+            tracks.add(new GridTrackInfo(lines.trackStart(i), lines.trackSize(i)));
+        }
+        Float emptyAxisLine = lines.hasSingleLine() ? Float.valueOf(lines.emptyAxisLine()) : null;
+        // The CSR keeps the declaration order of the template's name groups; the map is the
+        // placement lookup retained by the resolver (which also carries area-edge lines seeded
+        // for explicitly declared <area>-start/<area>-end names).
+        DetailedGridInfo.LineNames lineNameTable =
+            DetailedGridInfo.LineNames.fromLineGroups(lineNameGroups, lineNames);
+        return new DetailedGridInfo.Tracks(
+            counts.negativeImplicit, counts.explicit, counts.positiveImplicit,
+            tracks, emptyAxisLine, lineNameTable);
+    }
+
+    /**
+     * The grid-area edge table exposed through {@link DetailedGridInfo#areas()}: a snapshot of
+     * the resolver's separate area table (the {@code grid-template-areas} entries plus areas
+     * synthesised from explicitly declared {@code <area>-start}/{@code <area>-end} names). It is
+     * deliberately not part of the line-name table (#1185). The line numbers are the style-side
+     * explicit-relative numbers, not full-grid lines.
+     */
+    private static Map<String, DetailedGridInfo.GridArea> buildGridAreas(NamedLineResolver namedLineResolver) {
+        Map<String, NamedLineResolver.AreaSnapshot> edges = namedLineResolver.getAreaEdges();
+        Map<String, DetailedGridInfo.GridArea> areas = new LinkedHashMap<>(edges.size() * 2);
+        for (Map.Entry<String, NamedLineResolver.AreaSnapshot> entry : edges.entrySet()) {
+            NamedLineResolver.AreaSnapshot edge = entry.getValue();
+            areas.put(entry.getKey(), new DetailedGridInfo.GridArea(
+                edge.rowStart(), edge.columnStart(), edge.rowEnd(), edge.columnEnd()));
+        }
+        return areas;
+    }
+
+    /**
+     * Build the full-grid 1-based grid areas of the in-flow items in document order.
+     *
+     * <p>Auto-placement always fills in a start line for both axes of every in-flow item, so the
+     * end line is derived from the item's span (the placement algorithm's own extent) rather than
+     * from the possibly-unset {@code columnEnd}/{@code rowEnd} fields. {@code negativeImplicit} is
+     * added because placed items use OriginZero coordinates (0 = start of the explicit grid) while
+     * {@link GridItemArea} uses full-grid 1-based lines (line 1 = start of the first implicit
+     * track).</p>
+     */
+    private static List<GridItemArea> buildItemAreas(List<GridItem> items, TrackCounts colCounts,
+                                                     TrackCounts rowCounts) {
+        List<GridItemArea> areas = new ArrayList<>(items.size());
+        for (GridItem item : items) {
+            int columnStart = item.columnStart != null ? item.columnStart : 0;
+            int rowStart = item.rowStart != null ? item.rowStart : 0;
+            int columnEnd = columnStart + Math.max(1, item.columnSpan);
+            int rowEnd = rowStart + Math.max(1, item.rowSpan);
+            areas.add(new GridItemArea(
+                rowStart + rowCounts.negativeImplicit + 1,
+                rowEnd + rowCounts.negativeImplicit + 1,
+                columnStart + colCounts.negativeImplicit + 1,
+                columnEnd + colCounts.negativeImplicit + 1));
+        }
+        return areas;
+    }
+
+    /**
+     * The rectangle the grid container itself contributes to its scrollable overflow region.
+     *
+     * <p>This is upstream {@code grid/mod.rs}'s {@code is_scroll_container} union (SO-02): a scroll
+     * container's own end padding is part of its reachable region (bottom/right in LTR, the client
+     * width on the reversed inline axis in RTL), while a container that is not a scroll container
+     * only reaches its client area's inline end in RTL (its client area is the region the content
+     * is aligned in). Unioning these rectangles with the children's contributions means a negative
+     * end margin can never shrink the region below the container's own padding.</p>
+     *
+     * @param clientSize        the container's client-area extent
+     * @param padding           the container's resolved padding
+     * @param rtl               whether the container's inline axis is reversed
+     * @param isScrollContainer whether either axis is a scroll container
+     * @return the container's own contribution in its padding-box frame
+     */
+    private static FloatRect containerPaddingOverflowRect(FloatSize clientSize, FloatRect padding,
+                                                          boolean rtl, boolean isScrollContainer) {
+        if (!isScrollContainer) {
+            return rtl ? new FloatRect(0f, clientSize.width, 0f, 0f) : FloatRect.zero();
+        }
+        return rtl
+               ? new FloatRect(Math.min(clientSize.width - padding.left, 0f), clientSize.width, 0f, padding.bottom)
+               : new FloatRect(0f, padding.right, 0f, padding.bottom);
+    }
+
+    /**
+     * Builds a container's {@link LayoutOutput} with its scrollable overflow rectangle, keeping the
+     * legacy {@code contentSize}/{@code firstBaselines} semantics of
+     * {@link LayoutOutput#fromSizesAndBaselines}. The canonical record constructor is used so the
+     * computed rectangle reaches the public {@link Layout} instead of being replaced by
+     * {@link ScrollableOverflow#ZERO} (SO-01).
+     */
+    private static LayoutOutput layoutOutput(FloatSize size, FloatSize contentSize,
+                                            ScrollableOverflow scrollableOverflow, FloatPoint firstBaselines) {
+        return new LayoutOutput(
+            size,
             contentSize,
-            new FloatPoint(NaN, containerBaseline)
+            scrollableOverflow,
+            firstBaselines,
+            Baselines.fromFirst(firstBaselines),
+            CollapsibleMarginSet.ZERO,
+            CollapsibleMarginSet.ZERO,
+            false
         );
     }
 
@@ -1004,6 +830,7 @@ public class GridComputer {
         for (NodeId childId : tree.getChildren(node)) {
             TaffyStyle childStyle = tree.getStyle(childId);
             if (childStyle.getBoxGenerationMode() == BoxGenerationMode.NONE) continue;
+            if (layoutComputer.usesInitialContainingBlock(node, childStyle)) continue;
 
             Layout childLayout = tree.getUnroundedLayout(childId);
             if (childLayout == null) continue;
@@ -1023,104 +850,300 @@ public class GridComputer {
 
     /**
      * Calculate the first baseline of the grid container.
-     * This is based on the first baseline-aligned item in the first row, or the first item if none are baseline-aligned.
+     * <p>
+     * The baseline is taken from the final layout of the first item of the first row (upstream
+     * #1322): during track sizing an item's baseline is only measured from its intrinsic layout,
+     * and an item that does not participate in baseline alignment has none at all, so using the
+     * measured value made the container report the item's bottom edge instead of its real first
+     * baseline.
+     * <p>
+     * Only items participating in baseline alignment can provide the container's baseline
+     * (upstream #1125 / 3dbf2e46): if the row's first item does not participate, the row's first
+     * participating item is used, and the row's first item is the fallback. The item's relative
+     * offset is excluded ({@link GridItem#yPosition}, upstream #1323), and a scroll container's
+     * baseline is clamped to its border box by the final-layout pass (#1108).
      */
     private float calculateContainerBaseline(List<GridItem> items) {
         if (items.isEmpty()) {
             return NaN;
         }
 
-        // Sort items by row start position
-        List<GridItem> sortedItems = new ArrayList<>(items);
-        sortedItems.sort((a, b) -> {
-            int aRowStart = a.rowStart != null ? a.rowStart : 0;
-            int bRowStart = b.rowStart != null ? b.rowStart : 0;
-            return Integer.compare(aRowStart, bRowStart);
-        });
-
-        // Get the first row index
-        var firstItem = sortedItems.get(0);
-        int firstRow = firstItem.rowStart != null ? firstItem.rowStart : 0;
-
-        // Find all items in the first row
-        List<GridItem> firstRowItems = new ArrayList<>();
-        for (GridItem item : sortedItems) {
-            int rowStart = item.rowStart != null ? item.rowStart : 0;
-            if (rowStart != firstRow) break;
-            firstRowItems.add(item);
+        // The first row is the one with the lowest row start index
+        int firstRow = Integer.MAX_VALUE;
+        for (GridItem item : items) {
+            firstRow = Math.min(firstRow, item.rowStart != null ? item.rowStart : 0);
         }
 
-        // Check if any items in this row are baseline aligned
-        GridItem baselineItem = null;
-        for (GridItem item : firstRowItems) {
-            if (item.alignSelf == AlignItems.BASELINE) {
-                baselineItem = item;
-                break;
+        // The row's first item (in document order) and its first baseline participant
+        GridItem firstItemInRow = null;
+        GridItem chosenItem = null;
+        for (GridItem item : items) {
+            int rowStart = item.rowStart != null ? item.rowStart : 0;
+            if (rowStart != firstRow) continue;
+            if (firstItemInRow == null) {
+                firstItemInRow = item;
+            }
+            if (chosenItem == null && item.participatesInBaselineAlignment()) {
+                chosenItem = item;
             }
         }
+        if (chosenItem == null) {
+            chosenItem = firstItemInRow;
+        }
 
-        // Use first baseline-aligned item, or first item if none
-        GridItem chosenItem = (baselineItem != null) ? baselineItem : firstRowItems.get(0);
-
-        // Calculate baseline: y_position + baseline (or height if baseline is null)
-        float yPosition = (chosenItem.location != null) ? chosenItem.location.y : 0f;
-        float height = (chosenItem.computedSize != null && !Float.isNaN(chosenItem.computedSize.height))
-                       ? chosenItem.computedSize.height : 0f;
-        float baseline = (!Float.isNaN(chosenItem.baseline)) ? chosenItem.baseline : height;
-
-        return yPosition + baseline;
+        // Calculate baseline: y_position (without relative offset) + border-box baseline
+        // (or the border-box height when the item reports none)
+        return chosenItem.yPosition + (Float.isNaN(chosenItem.baseline) ? chosenItem.height : chosenItem.baseline);
     }
 
     /**
-     * Calculate track offsets from track sizes and gap.
-     * Each offset is the distance from the start of the grid (border edge) to the start of that track.
-     * Collapsed tracks (size = 0) do not contribute gaps between them and adjacent tracks.
+     * The grid line positions of one axis, used to resolve absolutely positioned children (OF-08).
+     * <p>
+     * Positions are logical: measured from the content box's inline-start edge (the left content edge for
+     * LTR, the right content edge for RTL) and growing towards the inline-end, with the content alignment
+     * offset and the space-* gap distribution already applied. {@link #physical(float)} converts a logical
+     * position into container coordinates.
+     * <p>
+     * Grid lines used by absolutely positioned children resolve to the edges of the tracks adjacent to the
+     * line rather than to the raw gutter offset (upstream #1071):
+     * <ul>
+     *   <li>as a start edge, a line resolves to the start of the first non-collapsed track that follows it;</li>
+     *   <li>as an end edge, a line resolves to the end of the last non-collapsed track that precedes it.</li>
+     * </ul>
+     * so that free space distributed by align-content/justify-content is not included in the grid area, and
+     * gutters adjacent to collapsed tracks (which overlap) are not counted twice (upstream #1266).
      */
-    private FloatList calculateTrackOffsets(FloatList trackSizes, float gap, float borderStart) {
-        FloatList offsets = new FloatArrayList();
-        float currentOffset = borderStart;
-        boolean previousWasNonCollapsed = false;
+    private static final class GridAxisLines {
+        private final float[] starts;   // logical start position of each track; the last entry is the end of the grid
+        private final float[] ends;     // logical end position of each track
+        private final boolean[] nonCollapsed;
+        private final float origin;
+        private final float innerSize;
+        private final boolean reversed;
 
-        for (int i = 0; i < trackSizes.size(); i++) {
-            float trackSize = trackSizes.getFloat(i);
-            boolean isCollapsed = (trackSize == 0);
+        GridAxisLines(GridTrack[] tracks, AxisGeometry geometry, AlignContent alignment, float origin,
+                      float innerSize, boolean reversed) {
+            int trackCount = tracks.length / 2;
+            this.starts = new float[trackCount + 1];
+            this.ends = new float[trackCount];
+            this.nonCollapsed = new boolean[trackCount];
+            this.origin = origin;
+            this.innerSize = innerSize;
+            this.reversed = reversed;
 
-            // Add gap before this track if:
-            // - This track is not collapsed AND
-            // - The previous track was non-collapsed
-            if (!isCollapsed && previousWasNonCollapsed) {
-                currentOffset += gap;
+            // Collapsed tracks do not take part in the alignment, but if there are no others then the single line
+            // that is left of the grid is aligned (upstream align_tracks).
+            float freeSpace = innerSize - GridTrackSizing.sizeOf(tracks);
+            int alignedCount = geometry.nonCollapsedTrackCount();
+            AlignContent keyword = AlignmentHelper.applyAlignmentFallback(alignment, freeSpace, alignedCount);
+            boolean isFirst = true;
+            float position = alignedCount == 0
+                ? AlignmentHelper.computeAlignmentOffset(freeSpace, 0, 0f, keyword, false, true)
+                : 0f;
+            for (int i = 0; i < trackCount; i++) {
+                position += tracks[2 * i].baseSize;
+                nonCollapsed[i] = !geometry.isCollapsed(i);
+                if (nonCollapsed[i]) {
+                    position += AlignmentHelper.computeAlignmentOffset(
+                        freeSpace, alignedCount, 0f, keyword, false, isFirst);
+                    isFirst = false;
+                }
+                starts[i] = position;
+                position += tracks[2 * i + 1].baseSize;
+                ends[i] = position;
             }
-
-            offsets.add(currentOffset);
-            currentOffset += trackSize;
-
-            if (!isCollapsed) {
-                previousWasNonCollapsed = true;
-            }
+            starts[trackCount] = position;
         }
-        // Add final offset (after all tracks)
-        offsets.add(currentOffset);
-        return offsets;
+
+        /** The physical extent between two lines, where a line that is null stands for the edge of the container. */
+        FloatLine between(Integer startLine, Integer endLine, float containerStart, float containerEnd) {
+            float start = startLine == null ? (reversed ? containerEnd : containerStart) : startEdge(startLine);
+            float end = endLine == null ? (reversed ? containerStart : containerEnd) : endEdge(endLine);
+            // Tracks that overflow the container can put its edge ahead of the start line, which leaves the area empty.
+            return reversed ? new FloatLine(Math.min(end, start), start) : new FloatLine(start, Math.max(end, start));
+        }
+
+        /** Convert a logical position (from the inline-start edge) into container coordinates. */
+        float physical(float logical) {
+            return reversed ? origin + innerSize - logical : origin + logical;
+        }
+
+        /** The number of tracks in this axis (collapsed tracks are included). */
+        int trackCount() {
+            return ends.length;
+        }
+
+        /**
+         * The physical start (left/top) edge of the track at {@code index}, relative to the
+         * container's border box. In RTL the logical start is the physical right edge, so this
+         * reports the physical left edge and {@code trackStart(i) <= trackStart(i) + trackSize(i)}
+         * holds for every track.
+         */
+        float trackStart(int index) {
+            if (index < 0 || index >= ends.length) {
+                throw new IndexOutOfBoundsException("track index " + index + " out of range [0, " + ends.length + ")");
+            }
+            return physical(reversed ? ends[index] : starts[index]);
+        }
+
+        /** The used size of the track at {@code index}; {@code 0} for a collapsed auto-fit track. */
+        float trackSize(int index) {
+            if (index < 0 || index >= ends.length) {
+                throw new IndexOutOfBoundsException("track index " + index + " out of range [0, " + ends.length + ")");
+            }
+            return ends[index] - starts[index];
+        }
+
+        /** The number of tracks that are not collapsed by auto-fit. */
+        int nonCollapsedTrackCount() {
+            int count = 0;
+            for (boolean track : nonCollapsed) {
+                if (track) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        /**
+         * Whether the axis has no track that participates in track alignment: either no tracks at
+         * all, or every track is collapsed by {@code auto-fit}. That is the state in which the
+         * axis behaves as a single grid line positioned by content alignment (GR-14 / #1167).
+         */
+        boolean hasSingleLine() {
+            return nonCollapsedTrackCount() == 0;
+        }
+
+        /**
+         * The physical position of the axis' single grid line when {@link #hasSingleLine()} is
+         * true: the same content-alignment offset and RTL conversion used by the absolutely
+         * positioned child path (GR-14 / #1167). A collapsed run is anchored at this line.
+         */
+        float emptyAxisLine() {
+            if (!hasSingleLine()) {
+                throw new IllegalStateException("emptyAxisLine is only defined for an axis without non-collapsed tracks");
+            }
+            return physical(starts[0]);
+        }
+
+        /** The physical position of a grid line used as a start edge. */
+        float startEdge(int lineIndex) {
+            int from = Math.max(0, lineIndex);
+            for (int i = from; i < nonCollapsed.length; i++) {
+                if (nonCollapsed[i]) return physical(starts[i]);
+            }
+            return physical(starts[starts.length - 1]);
+        }
+
+        /** The physical position of a grid line used as an end edge. */
+        float endEdge(int lineIndex) {
+            for (int i = Math.min(lineIndex, nonCollapsed.length) - 1; i >= 0; i--) {
+                if (nonCollapsed[i]) return physical(ends[i]);
+            }
+            // No track precedes this line: resolve to the start of the first track that follows it.
+            for (int i = Math.max(0, lineIndex); i < nonCollapsed.length; i++) {
+                if (nonCollapsed[i]) return physical(starts[i]);
+            }
+            return physical(starts[starts.length - 1]);
+        }
     }
 
-    private List<GridItem> generateGridItems(NodeId node, TaffyStyle containerStyle, FloatSize nodeInnerSize) {
+    /**
+     * Create a {@link NamedLineResolver} for a grid container.
+     * <p>
+     * The explicit track counts are derived from the <em>expanded</em> templates (so that a
+     * {@code repeat()} contributes its expanded track count, GR-17 / #1035) combined with the
+     * {@code grid-template-areas} template size (which defaults to the extents of the named areas
+     * but may be larger because of unnamed "." cells, GR-16 / upstream #1024), and clamped into the
+     * limited grid. The same resolver
+     * instance is used by the in-flow placement pass and by the absolutely positioned children, so
+     * that named-line lookup and fallback numbering are identical on both paths and named lines are
+     * resolved exactly once before the grid size estimate (GR-15 / #1259).
+     *
+     * @param containerStyle      the grid container's style
+     * @param expandedColumns     the column template with auto-repetitions expanded
+     * @param expandedRows        the row template with auto-repetitions expanded
+     * @param columnAutoRepetitions the number of times the column auto-repetition is expanded
+     * @param rowAutoRepetitions    the number of times the row auto-repetition is expanded
+     */
+    private NamedLineResolver createNamedLineResolver(TaffyStyle containerStyle,
+                                                      List<TrackSizingFunction> expandedColumns,
+                                                      List<TrackSizingFunction> expandedRows,
+                                                      int columnAutoRepetitions,
+                                                      int rowAutoRepetitions) {
+        NamedLineResolver namedLineResolver =
+            new NamedLineResolver(containerStyle, columnAutoRepetitions, rowAutoRepetitions);
+        // The area template size is taken from the style rather than derived from the named areas:
+        // unnamed (".") cells can make the template larger than the extents of the named areas and
+        // they still contribute explicit tracks (GR-16 / upstream #1024).
+        namedLineResolver.setExplicitColumnCount(
+            explicitTrackCount(expandedColumns, containerStyle.getGridTemplateAreaColumnCount()));
+        namedLineResolver.setExplicitRowCount(
+            explicitTrackCount(expandedRows, containerStyle.getGridTemplateAreaRowCount()));
+        return namedLineResolver;
+    }
+
+    /**
+     * The number of explicit tracks in one axis: the expanded template track count, extended to the
+     * {@code grid-template-areas} template size and clamped into the limited grid (upstream
+     * {@code explicit_col_count = max(template_count, area_count).min(MAX_GRID_TRACKS)}).
+     */
+    private static int explicitTrackCount(List<TrackSizingFunction> expandedTemplate, int areaTrackCount) {
+        int templateCount = (expandedTemplate != null) ? Math.min(expandedTemplate.size(), MAX_GRID_TRACKS) : 0;
+        return Math.max(templateCount, Math.min(areaTrackCount, MAX_GRID_TRACKS));
+    }
+
+    private List<GridItem> generateGridItems(NodeId node, TaffyStyle containerStyle, FloatSize nodeInnerSize,
+                                             NamedLineResolver namedLineResolver) {
         TaffyTree tree = layoutComputer.getTree();
-        List<GridItem> items = new ArrayList<>();
 
-        // Get explicit track counts for negative line number resolution
-        List<TrackSizingFunction> templateCols = containerStyle.getGridTemplateColumns();
-        List<TrackSizingFunction> templateRows = containerStyle.getGridTemplateRows();
-        int explicitColCount = (templateCols != null) ? templateCols.size() : 0;
-        int explicitRowCount = (templateRows != null) ? templateRows.size() : 0;
+        // A pass lays the same container out at several known sizes (track sizing measurements,
+        // then the final layout). The style-derived metadata and placements were built once; only
+        // the per-pass results have to be restored before the list is consumed again.
+        GridItemListCache cache = itemListCache(tree);
+        CachedGridItemList cached = cache.lists.get(node.getId());
+        if (cached != null && cached.matches(nodeInnerSize)) {
+            resetPerPassState(cached.items);
+            return cached.items;
+        }
 
-        // Create NamedLineResolver for resolving named grid lines
-        NamedLineResolver namedLineResolver = new NamedLineResolver(containerStyle);
-        namedLineResolver.setExplicitColumnCount(explicitColCount);
-        namedLineResolver.setExplicitRowCount(explicitRowCount);
+        // A list built by an earlier pass whose child styles, child list, in-flow membership,
+        // container direction and inner-size basis are all unchanged. Its style-derived metadata
+        // is still current; only the per-pass results have to be cleared.
+        List<NodeId> children = tree.getChildren(node);
+        TaffyDirection containerDirection = layoutComputer.resolveDirection(node);
+        NodeData containerData = tree.getNodeData(node);
+        if (containerData != null) {
+            GridItemCache persistent = containerData.getGridItemCache();
+            if (persistent != null
+                && persistent.matches(containerData, children, tree, nodeInnerSize, containerDirection)) {
+                List<GridItem> reused = persistent.items;
+                resetPerPassState(reused);
+                cache.store(node.getId(), reused, nodeInnerSize, persistent.innerSizeIndependent);
+                return reused;
+            }
+        }
+
+        // Sized up front: a grid container commonly has one item per child, and growing the list
+        // would copy it repeatedly for a large grid.
+        List<GridItem> items = new ArrayList<>(children.size());
+        // Whether every in-flow child's metadata resolves independently of the container's inner
+        // size. The placement dependency is checked once after the loop (auto-repetition counts
+        // are the only size-dependent input of the parsed placements).
+        boolean innerSizeIndependent = true;
+
+        // Explicit track counts for negative line number resolution. They come from the resolver so
+        // that in-flow items, absolutely positioned items and named-line fallbacks all number their
+        // lines against the same (expanded template + grid areas) explicit grid.
+        int explicitColCount = namedLineResolver.getExplicitColumnCount();
+        int explicitRowCount = namedLineResolver.getExplicitRowCount();
+
+        // A grid's items usually repeat the same few placements (a fully auto-placed grid has one),
+        // so the parsed placement is memoized for this layout run instead of being rebuilt per item.
+        GridPlacementMemo placementMemo = new GridPlacementMemo();
 
         int order = 0;
-        for (NodeId childId : tree.getChildren(node)) {
+        for (NodeId childId : children) {
             TaffyStyle childStyle = tree.getStyle(childId);
             if (childStyle.getBoxGenerationMode() == BoxGenerationMode.NONE) {
                 order++;
@@ -1132,12 +1155,17 @@ public class GridComputer {
             item.order = order++;
             item.position = childStyle.getPosition();
 
-            Float aspectRatio = childStyle.getAspectRatio();
             FloatRect itemPadding = Resolve.resolveRectOrZero(childStyle.getPadding(), nodeInnerSize.width);
             FloatRect itemBorder = Resolve.resolveRectOrZero(childStyle.getBorder(), nodeInnerSize.width);
             item.padding = itemPadding;
             item.border = itemBorder;
-            item.aspectRatio = aspectRatio;
+            item.basePadding = itemPadding;
+            item.baseBorder = itemBorder;
+            // Keep the raw styles: percentage padding/border/size/min/max/margin resolve against the
+            // grid area during intrinsic sizing and placement (GR-06 / upstream #960).
+            item.rawPadding = childStyle.getPadding();
+            item.rawBorder = childStyle.getBorder();
+            item.aspectRatio = childStyle.getAspectRatio();
 
             // Store raw (unresolved) size styles for later re-resolution with known grid area
             item.rawSize = childStyle.getSize();
@@ -1145,51 +1173,36 @@ public class GridComputer {
             item.rawMaxSize = childStyle.getMaxSize();
             item.boxSizing = childStyle.getBoxSizing();
 
-            FloatSize paddingBorderSum = new FloatSize(
-                itemPadding.left + itemPadding.right + itemBorder.left + itemBorder.right,
-                itemPadding.top + itemPadding.bottom + itemBorder.top + itemBorder.bottom
-            );
-
-            FloatSize boxSizingAdj = childStyle.getBoxSizing() == BoxSizing.CONTENT_BOX
-                                     ? paddingBorderSum
-                                     : FloatSize.ZERO;
-
-            item.size = maybeAdd(maybeApplyAspectRatio(
-                Resolve.maybeResolveSize(childStyle.getSize(), nodeInnerSize), aspectRatio), boxSizingAdj);
-            // minSize must be at least paddingBorderSum (CSS spec: size cannot be smaller than padding+border)
-            FloatSize resolvedMinSize = maybeAdd(maybeApplyAspectRatio(
-                Resolve.maybeResolveSize(childStyle.getMinSize(), nodeInnerSize), aspectRatio), boxSizingAdj);
-            // Ensure minSize is at least paddingBorderSum, even if minSize was not explicitly set
-            item.minSize = new FloatSize(
-                Math.max(!Float.isNaN(resolvedMinSize.width) ? resolvedMinSize.width : 0f, paddingBorderSum.width),
-                Math.max(!Float.isNaN(resolvedMinSize.height) ? resolvedMinSize.height : 0f, paddingBorderSum.height)
-            );
-            item.maxSize = maybeAdd(maybeApplyAspectRatio(
-                Resolve.maybeResolveSize(childStyle.getMaxSize(), nodeInnerSize), aspectRatio), boxSizingAdj);
-
             item.rawMargin = childStyle.getMargin();
             item.margin = Resolve.resolveRectLpaOrZero(childStyle.getMargin(), nodeInnerSize.width);
+            item.baseMargin = item.margin;
             item.inset = childStyle.getInset();
             item.overflow = childStyle.getOverflow();
             item.scrollbarWidth = childStyle.getScrollbarWidth();
-            item.isCompressibleReplaced = childStyle.getItemIsReplaced();
+            // The minimum contribution resolves an indefinite percentage max-size against zero only
+            // for replaced elements (upstream #1351); its compressible-replaced cap still applies to
+            // every compressible replaced item (form controls included).
+            item.isCompressibleReplaced = childStyle.isCompressibleReplaced();
+            item.isReplaced = childStyle.getItemIsReplaced();
 
-            // Alignment for track sizing: use child's preference, or parent's default, or STRETCH
-            // This merged value is used during track sizing (computeItemKnownDimensions).
-            // Final placement (placeItems) re-reads raw values to apply aspectRatio rules.
+            // Alignment for track sizing: use child's preference, or parent's default, or STRETCH.
+            // This merged value is used during track sizing (GridItem#computeKnownDimensions), where
+            // upstream's GridItem::is_stretch_aligned treats both 'stretch' and (non-replaced)
+            // 'normal' as stretching (#1254). Final placement (placeItems) re-reads the raw values to
+            // apply the grid item 'normal' rules and self-relative resolution.
             AlignItems parentAlignItems = containerStyle.getAlignItems();
             AlignItems parentJustifyItems = containerStyle.justifyItems;
-            AlignItems resolvedAlignItems = (parentAlignItems != null && parentAlignItems != AlignItems.AUTO)
-                                            ? parentAlignItems
-                                            : AlignItems.STRETCH;
-            AlignItems resolvedJustifyItems = (parentJustifyItems != null && parentJustifyItems != AlignItems.AUTO)
-                                              ? parentJustifyItems
-                                              : AlignItems.STRETCH;
+            AlignItems resolvedAlignItems = resolveTrackSizingAlignment(parentAlignItems, item.isReplaced);
+            AlignItems resolvedJustifyItems = resolveTrackSizingAlignment(parentJustifyItems, item.isReplaced);
 
             AlignItems rawAlignSelf = childStyle.getAlignSelf();
             AlignItems rawJustifySelf = childStyle.justifySelf;
-            item.alignSelf = (rawAlignSelf != null && rawAlignSelf != AlignItems.AUTO) ? rawAlignSelf : resolvedAlignItems;
-            item.justifySelf = (rawJustifySelf != null && rawJustifySelf != AlignItems.AUTO) ? rawJustifySelf : resolvedJustifyItems;
+            item.alignSelf = (rawAlignSelf != null && rawAlignSelf != AlignItems.AUTO)
+                             ? resolveTrackSizingAlignment(rawAlignSelf, item.isReplaced)
+                             : resolvedAlignItems;
+            item.justifySelf = (rawJustifySelf != null && rawJustifySelf != AlignItems.AUTO)
+                               ? resolveTrackSizingAlignment(rawJustifySelf, item.isReplaced)
+                               : resolvedJustifyItems;
 
             // Grid placement - properly handle LINE, SPAN, NAMED_LINE, NAMED_SPAN, and AUTO
             GridPlacement colStart = childStyle.getGridColumnStart();
@@ -1197,33 +1210,222 @@ public class GridComputer {
             GridPlacement rowStart = childStyle.getGridRowStart();
             GridPlacement rowEnd = childStyle.getGridRowEnd();
 
-            // Resolve named lines to numeric lines first
-            TaffyLine<GridPlacement> resolvedCol = namedLineResolver.resolveColumnNames(
-                new TaffyLine<>(colStart, colEnd));
-            TaffyLine<GridPlacement> resolvedRow = namedLineResolver.resolveRowNames(
-                new TaffyLine<>(rowStart, rowEnd));
+            // Resolve named lines to numeric lines first. A style with no named lines/areas and no
+            // named placement cannot resolve to anything, so the pair is used as-is: that avoids two
+            // temporary TaffyLine objects per item, which matters on grids with many items.
+            GridPlacement resolvedColStart = colStart;
+            GridPlacement resolvedColEnd = colEnd;
+            GridPlacement resolvedRowStart = rowStart;
+            GridPlacement resolvedRowEnd = rowEnd;
+            if (namedLineResolver.hasNamedLines()
+                || isNamedPlacement(colStart) || isNamedPlacement(colEnd)
+                || isNamedPlacement(rowStart) || isNamedPlacement(rowEnd)) {
+                TaffyLine<GridPlacement> resolvedCol = namedLineResolver.resolveColumnNames(
+                    new TaffyLine<>(colStart, colEnd));
+                TaffyLine<GridPlacement> resolvedRow = namedLineResolver.resolveRowNames(
+                    new TaffyLine<>(rowStart, rowEnd));
+                resolvedColStart = resolvedCol.start;
+                resolvedColEnd = resolvedCol.end;
+                resolvedRowStart = resolvedRow.start;
+                resolvedRowEnd = resolvedRow.end;
+            }
 
             // Parse column placement with explicit track count for negative line resolution
-            GridPlacementResult colPlacement = parseGridPlacement(resolvedCol.start, resolvedCol.end, explicitColCount);
+            GridPlacementResult colPlacement = placementMemo.resolve(resolvedColStart, resolvedColEnd,
+                explicitColCount);
             item.columnStart = colPlacement.startIndex;
             item.columnEnd = colPlacement.endIndex;
             item.columnSpan = colPlacement.span;
 
             // Parse row placement with explicit track count for negative line resolution
-            GridPlacementResult rowPlacement = parseGridPlacement(resolvedRow.start, resolvedRow.end, explicitRowCount);
+            GridPlacementResult rowPlacement = placementMemo.resolve(resolvedRowStart, resolvedRowEnd,
+                explicitRowCount);
             item.rowStart = rowPlacement.startIndex;
             item.rowEnd = rowPlacement.endIndex;
             item.rowSpan = rowPlacement.span;
+            // autoPlaceItems assigns an auto-positioned item's start line during the pass; the
+            // parsed (possibly null) placement is the state a reused item must start from.
+            item.baseColumnStart = item.columnStart;
+            item.baseRowStart = item.rowStart;
+            item.baseColumnSpan = item.columnSpan;
+            item.baseRowSpan = item.rowSpan;
 
-            item.computedSize = new FloatSize(0f, 0f);
-            item.location = new FloatPoint(0f, 0f);
 
-            if (item.position != TaffyPosition.ABSOLUTE) {
+            if (!item.position.isOutOfFlow()) {
                 items.add(item);
+                if (innerSizeIndependent && hasInnerSizeDependentValues(childStyle)) {
+                    innerSizeIndependent = false;
+                }
             }
         }
 
+        boolean basisIndependent = innerSizeIndependent
+                                   && !templateHasAutoRepeat(containerStyle.gridTemplateColumnsWithRepeat)
+                                   && !templateHasAutoRepeat(containerStyle.gridTemplateRowsWithRepeat);
+        if (!items.isEmpty()) {
+            cache.store(node.getId(), items, nodeInnerSize, basisIndependent);
+            storeGridItemCache(tree, containerData, children, containerDirection, items, nodeInnerSize,
+                basisIndependent);
+        }
         return items;
+    }
+
+    /**
+     * Stores a freshly built item list on the container's {@link NodeData} so a later pass can
+     * reuse it. The per-child stamps are read once per build; a node that vanished between the
+     * build and this store (or a list larger than the tree itself) simply leaves the container
+     * without a cache.
+     */
+    private static void storeGridItemCache(TaffyTree tree, NodeData containerData, List<NodeId> children,
+                                           TaffyDirection containerDirection, List<GridItem> items,
+                                           FloatSize innerSize, boolean innerSizeIndependent) {
+        if (containerData == null) {
+            return;
+        }
+        int childCount = children.size();
+        long[] childVersions = new long[childCount];
+        boolean[] childInFlow = new boolean[childCount];
+        for (int i = 0; i < childCount; i++) {
+            NodeData child = tree.getNodeData(children.get(i));
+            if (child == null) {
+                return;
+            }
+            boolean inFlow = isInFlowGridItem(child.getStyle());
+            childInFlow[i] = inFlow;
+            childVersions[i] = inFlow ? child.getContentVersion() : 0L;
+        }
+        if (items.size() > tree.totalNodeCount()) {
+            // Defensive: every cached entry is a distinct in-flow child of this container, so a
+            // list cannot be larger than the tree. Never let a bookkeeping mistake pin more.
+            return;
+        }
+        containerData.setGridItemCache(new GridItemCache(
+            items,
+            containerData.getContentVersion(),
+            containerData.getChildrenVersion(),
+            childVersions,
+            childInFlow,
+            containerDirection,
+            innerSize,
+            innerSizeIndependent
+        ));
+    }
+
+    /**
+     * Clears the per-pass results the grid layout stages fill into an item list before the list is
+     * handed out again. A fresh item starts at zero in every layout-result field and at its
+     * style-resolved padding/border/margin and parsed placement; a reused item must arrive in the
+     * same state, because {@code autoPlaceItems} assigns auto-positioned start lines,
+     * {@code resolveItemBaselines} writes baselines and shims, the re-run checks fill the
+     * contribution caches and {@code placeItems} re-resolves padding/border/margin and writes the
+     * final size, location, scrollable overflow and baseline.
+     */
+    private static void resetPerPassState(List<GridItem> items) {
+        for (int i = 0, size = items.size(); i < size; i++) {
+            GridItem item = items.get(i);
+            // Style-derived metadata, restored to the values the build resolved.
+            item.padding = item.basePadding;
+            item.border = item.baseBorder;
+            item.margin = item.baseMargin;
+            item.columnStart = item.baseColumnStart;
+            item.rowStart = item.baseRowStart;
+            item.columnSpan = item.baseColumnSpan;
+            item.rowSpan = item.baseRowSpan;
+
+            // Layout results, back to the fresh-item defaults.
+            item.baseline = NaN;
+            item.baselineShim = 0f;
+            item.yPosition = 0f;
+            item.clearTrackSizingState();
+        }
+    }
+
+    /**
+     * Whether any child-style value {@link #generateGridItems} resolves against the container's
+     * inner size can actually depend on it.
+     *
+     * <p>The build resolves the child's padding and border against the container's content-box
+     * width and its size/min-size/max-size and margin against the content-box size; a {@code
+     * length} ignores that basis, whereas a percentage or a {@code calc()} expression (which may
+     * embed one) does not. Style keywords and {@code auto} resolve to {@link Float#NaN} regardless
+     * of the basis, so they are basis-independent too. The inset is kept as a raw style and is
+     * resolved against the grid area later, so it does not affect the cached metadata.</p>
+     */
+    private static boolean hasInnerSizeDependentValues(TaffyStyle style) {
+        return rectDependsOnInnerSize(style.getPadding())
+               || rectDependsOnInnerSize(style.getBorder())
+               || sizeDependsOnInnerSize(style.getSize())
+               || sizeDependsOnInnerSize(style.getMinSize())
+               || sizeDependsOnInnerSize(style.getMaxSize())
+               || lpaRectDependsOnInnerSize(style.getMargin());
+    }
+
+    private static boolean rectDependsOnInnerSize(TaffyRect<LengthPercentage> rect) {
+        return rect.left.isPercent() || rect.left.isCalc()
+               || rect.right.isPercent() || rect.right.isCalc()
+               || rect.top.isPercent() || rect.top.isCalc()
+               || rect.bottom.isPercent() || rect.bottom.isCalc();
+    }
+
+    private static boolean lpaRectDependsOnInnerSize(TaffyRect<LengthPercentageAuto> rect) {
+        return rect.left.isPercent() || rect.left.isCalc()
+               || rect.right.isPercent() || rect.right.isCalc()
+               || rect.top.isPercent() || rect.top.isCalc()
+               || rect.bottom.isPercent() || rect.bottom.isCalc();
+    }
+
+    private static boolean sizeDependsOnInnerSize(TaffySize<TaffyDimension> size) {
+        return size.width.isPercent() || size.width.isCalc()
+               || size.height.isPercent() || size.height.isCalc();
+    }
+
+    /**
+     * Whether a {@code repeat(auto-fill, ...)} / {@code repeat(auto-fit, ...)} component makes the
+     * expanded template - and therefore the explicit grid line count and the resolved named lines
+     * - depend on the container's inner size. A fixed-count repetition does not.
+     */
+    private static boolean templateHasAutoRepeat(List<GridTemplateComponent> template) {
+        if (template == null) {
+            return false;
+        }
+        for (int i = 0, size = template.size(); i < size; i++) {
+            GridTemplateComponent component = template.get(i);
+            if (component.isRepeat() && component.getRepeat().isAutoRepetition()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a child contributes a {@link GridItem} to the container's in-flow item list:
+     * {@code display: none} children are skipped and out-of-flow children are built but not added.
+     * Only {@code order} (the child's index) is shared with the in-flow items, so an out-of-flow
+     * child's style can change without affecting them.
+     */
+    private static boolean isInFlowGridItem(TaffyStyle childStyle) {
+        return childStyle.getBoxGenerationMode() != BoxGenerationMode.NONE
+               && !childStyle.getPosition().isOutOfFlow();
+    }
+
+    /**
+     * Resolve the alignment used for <em>track sizing</em> (upstream {@code GridItem::new} plus
+     * {@code is_stretch_aligned}, #1254).
+     *
+     * <p>An unset ({@link AlignItems#AUTO}) or explicit {@link AlignItems#NORMAL} alignment stretches
+     * during track sizing, unless the item is a replaced element, regardless of the item's preferred
+     * size. Other keywords are preserved, in particular
+     * {@code baseline} and {@code self-start}/{@code self-end}.</p>
+     *
+     * @param alignment  the item-level alignment, or the container's align-items/justify-items
+     * @param isReplaced whether the item is a replaced element
+     * @return the alignment to use during track sizing
+     */
+    private static AlignItems resolveTrackSizingAlignment(AlignItems alignment, boolean isReplaced) {
+        if (alignment == null || alignment == AlignItems.AUTO || alignment == AlignItems.NORMAL) {
+            return isReplaced ? AlignItems.START : AlignItems.STRETCH;
+        }
+        return alignment;
     }
 
     /**
@@ -1235,6 +1437,54 @@ public class GridComputer {
     private record GridPlacementResult(Integer startIndex, Integer endIndex, int span) {}
 
     /**
+     * Per-layout memo for {@link #parseGridPlacement(GridPlacement, GridPlacement, int)}.
+     * <p>
+     * A grid's items usually repeat the same handful of placements: a fully auto-placed grid has a
+     * single one, and real UIs consist mostly of auto-placed children. The memo keeps the parsed
+     * result of every distinct placement seen so far in this layout run, so the second and later
+     * items with that placement reuse the record and its resolved line numbers instead of allocating
+     * a new one per item. Placements are compared by value, so two distinct but equal
+     * {@link GridPlacement} instances hit the same entry.
+     * <p>
+     * The table is per layout run (items are generated once per grid layout) and only grows to the
+     * number of distinct placements in use.
+     */
+    private static final class GridPlacementMemo {
+        private GridPlacement[] starts = new GridPlacement[8];
+        private GridPlacement[] ends = new GridPlacement[8];
+        private int[] explicitTrackCounts = new int[8];
+        private GridPlacementResult[] results = new GridPlacementResult[8];
+        private int size;
+
+        GridPlacementResult resolve(GridPlacement start, GridPlacement end, int explicitTrackCount) {
+            for (int i = 0; i < size; i++) {
+                if (explicitTrackCounts[i] == explicitTrackCount
+                    && samePlacement(starts[i], start) && samePlacement(ends[i], end)) {
+                    return results[i];
+                }
+            }
+            GridPlacementResult result = parseGridPlacement(start, end, explicitTrackCount);
+            if (size == starts.length) {
+                int newLength = size * 2;
+                starts = java.util.Arrays.copyOf(starts, newLength);
+                ends = java.util.Arrays.copyOf(ends, newLength);
+                explicitTrackCounts = java.util.Arrays.copyOf(explicitTrackCounts, newLength);
+                results = java.util.Arrays.copyOf(results, newLength);
+            }
+            starts[size] = start;
+            ends[size] = end;
+            explicitTrackCounts[size] = explicitTrackCount;
+            results[size] = result;
+            size++;
+            return result;
+        }
+
+        private static boolean samePlacement(GridPlacement a, GridPlacement b) {
+            return a == b || (a != null && a.equals(b));
+        }
+    }
+
+    /**
      * Parse grid placement from start and end values.
      * Returns GridPlacementResult where:
      * - startIndex is OriginZero coordinate (null means auto, can be negative for implicit grid)
@@ -1243,39 +1493,53 @@ public class GridComputer {
      *
      * @param explicitTrackCount The number of explicit tracks for negative line number resolution
      */
-    private GridPlacementResult parseGridPlacement(GridPlacement start, GridPlacement end, int explicitTrackCount) {
+    private static GridPlacementResult parseGridPlacement(GridPlacement start, GridPlacement end,
+                                                          int explicitTrackCount) {
         Integer startIndex = null;
         Integer endIndex = null;
         int span = 1;
 
-        if (start.isLine()) {
+        // A null placement is an auto placement (the named-line resolver substitutes auto() for a
+        // missing value, and an item generated without named-line resolution keeps the raw value).
+        boolean startIsSpan = start != null && start.isSpan();
+        boolean endIsSpan = end != null && end.isSpan();
+
+        if (start != null && start.isLine()) {
             startIndex = resolveGridLine(start.getLineNumber(), explicitTrackCount);
         }
-        if (end.isLine()) {
+        if (end != null && end.isLine()) {
             endIndex = resolveGridLine(end.getLineNumber(), explicitTrackCount);
         }
-        if (start.isSpan()) {
-            span = start.getValue();
+        if (startIsSpan) {
+            span = clampGridSpan(start.getValue());
         }
-        if (end.isSpan()) {
-            span = end.getValue();
+        if (endIsSpan) {
+            span = clampGridSpan(end.getValue());
         }
 
-        // If we have start and end, compute span
         if (startIndex != null && endIndex != null) {
-            span = endIndex - startIndex;
-            if (span < 1) span = 1;
+            // Lines given in reverse order are swapped, and coinciding lines drop the end one.
+            int first = Math.min(startIndex, endIndex);
+            int last = Math.max(startIndex, endIndex);
+            startIndex = first;
+            endIndex = last == first ? first + 1 : last;
+            span = clampGridSpan(endIndex - startIndex);
         }
         // If we have start and span but no end
-        else if (startIndex != null && end.isSpan()) {
-            endIndex = startIndex + span;
+        else if (startIndex != null && endIsSpan) {
+            endIndex = clampOzLine((long) startIndex + span);
         }
         // If we have end and span but no start
-        else if (endIndex != null && start.isSpan()) {
-            startIndex = endIndex - span;
+        else if (endIndex != null && startIsSpan) {
+            startIndex = clampOzLine((long) endIndex - span);
         }
 
         return new GridPlacementResult(startIndex, endIndex, span);
+    }
+
+    /** Whether a placement resolves a named line or a named span, i.e. needs named-line resolution. */
+    private static boolean isNamedPlacement(GridPlacement placement) {
+        return placement != null && (placement.isNamedLine() || placement.isNamedSpan());
     }
 
     /**
@@ -1294,20 +1558,22 @@ public class GridComputer {
      * @param explicitTrackCount The number of explicit tracks
      * @return OriginZero line index, or null for auto
      */
-    private Integer resolveGridLine(int lineNumber, int explicitTrackCount) {
+    private static Integer resolveGridLine(int lineNumber, int explicitTrackCount) {
         if (lineNumber == 0) {
             // Grid line 0 is invalid, treat as auto
             return null;
         } else if (lineNumber > 0) {
             // Positive: line 1 = origin-zero 0, line 2 = origin-zero 1, etc.
-            return lineNumber - 1;
+            // Clamped into the limited grid (GR-05 / #986).
+            return clampOzLine((long) lineNumber - 1);
         } else {
             // Negative: line -1 = last line (explicitTrackCount), line -2 = second to last, etc.
             // explicitLineCount = explicitTrackCount + 1
             // line -1 -> explicitTrackCount + 1 + (-1) = explicitTrackCount
             // line -2 -> explicitTrackCount + 1 + (-2) = explicitTrackCount - 1
-            int explicitLineCount = explicitTrackCount + 1;
-            return explicitLineCount + lineNumber;
+            // Clamped into the limited grid (GR-05 / #986).
+            long explicitLineCount = (long) explicitTrackCount + 1;
+            return clampOzLine(explicitLineCount + lineNumber);
         }
     }
 
@@ -1326,29 +1592,35 @@ public class GridComputer {
             return new ArrayList<>();
         }
 
-        // Check if there's an auto-repetition
-        GridRepetition autoRepeat = null;
-        int autoRepeatIndex = -1;
-        for (int i = 0; i < template.size(); i++) {
-            GridTemplateComponent comp = template.get(i);
-            if (comp.isAutoRepetition()) {
-                autoRepeat = comp.getRepeat();
-                autoRepeatIndex = i;
-                break;
-            }
+        // Summarize the template's repetitions (GR-07 / upstream #946). An invalid template (a
+        // repetition with no tracks, more than one auto-repetition, or an auto-repetition combined
+        // with a non-fixed track) contributes no explicit tracks at all.
+        TemplateSummary summary = summarizeTemplate(template);
+        if (!summary.isValid()) {
+            return new ArrayList<>();
         }
 
+        GridRepetition autoRepeat = summary.firstAutoRepetitionIndex() >= 0
+                                    ? template.get(summary.firstAutoRepetitionIndex()).getRepeat() : null;
+        int autoRepeatIndex = summary.firstAutoRepetitionIndex();
+
         if (autoRepeat == null) {
-            // No auto-repetition, just expand normally
+            // No auto-repetition, just expand normally. The expanded template is truncated at the
+            // track limit so that a large explicit repetition count cannot create an unbounded
+            // number of tracks (GR-05 / #986 "clamp auto-repeat tracks at their insertion point").
             List<TrackSizingFunction> result = new ArrayList<>();
             for (GridTemplateComponent comp : template) {
                 if (comp.isSingle()) {
+                    if (result.size() >= MAX_GRID_TRACKS) break;
                     result.add(comp.getSingle());
                 } else if (comp.isRepeat()) {
                     GridRepetition repeat = comp.getRepeat();
                     int count = repeat.getCount();
                     for (int i = 0; i < count; i++) {
-                        result.addAll(repeat.getTracks());
+                        for (TrackSizingFunction track : repeat.getTracks()) {
+                            if (result.size() >= MAX_GRID_TRACKS) return result;
+                            result.add(track);
+                        }
                     }
                 }
             }
@@ -1356,45 +1628,193 @@ public class GridComputer {
         }
 
         // Has auto-repetition - calculate how many times to repeat
+        int numRepetitions = computeAutoRepetitionCount(template, autoRepeatIndex, autoRepeat,
+            containerSize, gap, summary);
+
+        // Build result with expanded repetitions, truncating the expanded template at the track limit.
+        List<TrackSizingFunction> result = new ArrayList<>();
+        for (int i = 0; i < template.size(); i++) {
+            GridTemplateComponent comp = template.get(i);
+            if (i == autoRepeatIndex) {
+                // Expand auto-repetition
+                for (int j = 0; j < numRepetitions; j++) {
+                    for (TrackSizingFunction track : autoRepeat.getTracks()) {
+                        if (result.size() >= MAX_GRID_TRACKS) return result;
+                        result.add(track);
+                    }
+                }
+            } else if (comp.isSingle()) {
+                if (result.size() >= MAX_GRID_TRACKS) return result;
+                result.add(comp.getSingle());
+            } else if (comp.isRepeat()) {
+                GridRepetition repeat = comp.getRepeat();
+                for (int j = 0; j < repeat.getCount(); j++) {
+                    for (TrackSizingFunction track : repeat.getTracks()) {
+                        if (result.size() >= MAX_GRID_TRACKS) return result;
+                        result.add(track);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * The track-count facts about a {@code grid-template-*} definition that upstream's
+     * {@code compute_explicit_grid_size_in_axis} derives in a single pass (GR-07 / upstream #946):
+     * the number of tracks contributed by every single-track definition and every fixed-count
+     * {@code repeat()}, the number of auto-repetitions, and the validity of the template.
+     * <p>
+     * Per CSS Grid, an auto-fill/auto-fit repetition may appear at most once, and the template may
+     * not combine it with tracks that have no fixed sizing component; a repetition with no tracks
+     * makes the whole definition invalid. An invalid template contributes no explicit tracks
+     * (upstream returns {@code (0, 0)} and {@code initialize_grid_tracks} then skips the template).
+     *
+     * @param nonAutoRepeatingTrackCount      tracks from single definitions and fixed-count repeats
+     * @param autoRepetitionCount             number of auto-fill/auto-fit repetitions
+     * @param firstAutoRepetitionIndex        index of the first auto-repetition, or -1
+     * @param hasZeroTrackRepetition          whether any repetition declares no tracks
+     * @param allTrackDefsHaveFixedComponent  whether every track has a fixed sizing component
+     */
+    private record TemplateSummary(int nonAutoRepeatingTrackCount, int autoRepetitionCount,
+                                   int firstAutoRepetitionIndex, boolean hasZeroTrackRepetition,
+                                   boolean allTrackDefsHaveFixedComponent) {
+        boolean isValid() {
+            if (hasZeroTrackRepetition) return false;
+            if (autoRepetitionCount == 0) return true;
+            return autoRepetitionCount == 1 && allTrackDefsHaveFixedComponent;
+        }
+    }
+
+    /**
+     * Summarize the repetitions of a grid template, mirroring upstream
+     * {@code compute_explicit_grid_size_in_axis} (GR-07 / upstream #946).
+     */
+    private static TemplateSummary summarizeTemplate(List<GridTemplateComponent> template) {
+        int nonAutoRepeatingTrackCount = 0;
+        int autoRepetitionCount = 0;
+        int firstAutoRepetitionIndex = -1;
+        boolean hasZeroTrackRepetition = false;
+        boolean allTrackDefsHaveFixedComponent = true;
+
+        for (int i = 0; i < template.size(); i++) {
+            GridTemplateComponent comp = template.get(i);
+            if (comp == null) continue;
+            if (comp.isSingle()) {
+                nonAutoRepeatingTrackCount = saturatingAdd(nonAutoRepeatingTrackCount, 1);
+                allTrackDefsHaveFixedComponent &= hasUpstreamFixedComponent(comp.getSingle());
+            } else if (comp.isRepeat()) {
+                GridRepetition repeat = comp.getRepeat();
+                if (repeat == null || repeat.getTrackCount() == 0) {
+                    hasZeroTrackRepetition = true;
+                    allTrackDefsHaveFixedComponent = false;
+                    continue;
+                }
+                if (repeat.isAutoRepetition()) {
+                    if (firstAutoRepetitionIndex < 0) firstAutoRepetitionIndex = i;
+                    autoRepetitionCount = saturatingAdd(autoRepetitionCount, 1);
+                } else {
+                    nonAutoRepeatingTrackCount = saturatingAdd(nonAutoRepeatingTrackCount,
+                        (int) Math.min(Integer.MAX_VALUE, (long) repeat.getCount() * repeat.getTrackCount()));
+                }
+                for (TrackSizingFunction track : repeat.getTracks()) {
+                    allTrackDefsHaveFixedComponent &= hasUpstreamFixedComponent(track);
+                }
+            }
+        }
+
+        return new TemplateSummary(Math.min(nonAutoRepeatingTrackCount, MAX_GRID_TRACKS),
+            autoRepetitionCount, firstAutoRepetitionIndex, hasZeroTrackRepetition,
+            allTrackDefsHaveFixedComponent);
+    }
+
+    /**
+     * Whether a track sizing function has a fixed component, using upstream's definition
+     * ({@code TrackSizingFunction::has_fixed_component}: the min or max sizing function is a
+     * length/percentage). Note that {@code fit-content()} does <em>not</em> count: upstream treats a
+     * template that combines an auto-repetition with a {@code fit-content()} track as invalid,
+     * whereas {@link TrackSizingFunction#hasFixedComponent()} (a legacy public helper) counts the
+     * fit-content() limit as fixed. Keeping the stricter rule here avoids changing that public
+     * helper while matching upstream's template validation (GR-07 / #946).
+     */
+    private static boolean hasUpstreamFixedComponent(TrackSizingFunction track) {
+        if (track == null) {
+            return false;
+        }
+        if (track.isFixed()) {
+            return track.getFixedValue() != null;
+        }
+        if (track.isMinmax()) {
+            return hasUpstreamFixedComponent(track.getMinFunc())
+                   || hasUpstreamFixedComponent(track.getMaxFunc());
+        }
+        return false;
+    }
+
+    /**
+     * A track sizing function's definite value against a parent size, or 0 when it has none
+     * (upstream {@code track_definite_value} in {@code compute_explicit_grid_size_in_axis}).
+     */
+    private static float definiteTrackValue(TrackSizingFunction track, float parentSize) {
+        if (track == null) return 0f;
+        float value = track.getDefiniteValue(parentSize);
+        return Float.isNaN(value) ? 0f : value;
+    }
+
+    /**
+     * The number of times the auto-repetition ({@code auto-fill}/{@code auto-fit}) at
+     * {@code autoRepeatIndex} is expanded in the axis with the passed definite container size and
+     * gap.
+     * <p>
+     * The result is the largest number of repetitions that does not overflow the container (or 1
+     * when the container size is indefinite), clamped into the limited grid at the repetition's
+     * insertion point so that the tracks before it are preserved and the tracks after it are
+     * truncated in source order (https://www.w3.org/TR/css-grid-1/#overlarge-grids, GR-05 / #986).
+     * <p>
+     * The named-line resolver (GR-17 / #1035) uses the very same count so that the line names of
+     * the tracks generated by the repetition are numbered identically to the expanded template.
+     *
+     * @param template        the grid template containing the auto-repetition
+     * @param autoRepeatIndex the index of the auto-repetition component in {@code template}
+     * @param autoRepeat      the auto-repetition component
+     * @param containerSize   the definite container size in this axis
+     * @param gap             the gap between tracks in this axis
+     * @param summary         the template's repetition summary (upstream #946)
+     */
+    private int computeAutoRepetitionCount(List<GridTemplateComponent> template, int autoRepeatIndex,
+                                           GridRepetition autoRepeat, float containerSize, float gap,
+                                           TemplateSummary summary) {
         int numRepetitions;
         if (Float.isNaN(containerSize) || containerSize <= 0) {
             // No definite container size, use 1 repetition
             numRepetitions = 1;
         } else {
-            // Calculate space used by non-repeating tracks
+            // Calculate space used by the non-auto-repeating tracks. Every non-auto track counts
+            // towards the number of gutters even when it has no definite value (upstream #946: the
+            // gutter count is non_auto_repeating_track_count, not the count of definite tracks).
             float nonRepeatingUsedSpace = 0f;
-            int nonRepeatingTrackCount = 0;
             for (int i = 0; i < template.size(); i++) {
                 if (i == autoRepeatIndex) continue;
                 GridTemplateComponent comp = template.get(i);
                 if (comp.isSingle()) {
-                    float val = comp.getSingle().getDefiniteValue(containerSize);
-                    if (!Float.isNaN(val)) {
-                        nonRepeatingUsedSpace += val;
-                        nonRepeatingTrackCount++;
-                    }
+                    nonRepeatingUsedSpace += definiteTrackValue(comp.getSingle(), containerSize);
                 } else if (comp.isRepeat()) {
                     GridRepetition repeat = comp.getRepeat();
-                    for (int j = 0; j < repeat.getCount(); j++) {
-                        for (TrackSizingFunction track : repeat.getTracks()) {
-                            float val = track.getDefiniteValue(containerSize);
-                            if (!Float.isNaN(val)) {
-                                nonRepeatingUsedSpace += val;
-                                nonRepeatingTrackCount++;
-                            }
-                        }
+                    if (repeat == null || repeat.isAutoRepetition()) continue;
+                    float perTrackSum = 0f;
+                    for (TrackSizingFunction track : repeat.getTracks()) {
+                        perTrackSum += definiteTrackValue(track, containerSize);
                     }
+                    nonRepeatingUsedSpace += perTrackSum * repeat.getCount();
                 }
             }
+            int nonRepeatingTrackCount = summary.nonAutoRepeatingTrackCount();
 
             // Calculate space per repetition
             float perRepetitionSpace = 0f;
             int tracksPerRepetition = autoRepeat.getTrackCount();
             for (TrackSizingFunction track : autoRepeat.getTracks()) {
-                float val = track.getDefiniteValue(containerSize);
-                if (!Float.isNaN(val)) {
-                    perRepetitionSpace += val;
-                }
+                perRepetitionSpace += definiteTrackValue(track, containerSize);
             }
 
             // First repetition includes gaps for non-repeating tracks
@@ -1412,31 +1832,78 @@ public class GridComputer {
                     numRepetitions = 1;
                 } else {
                     float remainingSpace = containerSize - firstRepUsedSpace;
-                    int extraReps = (int) Math.floor(remainingSpace / perRepTotal);
-                    numRepetitions = 1 + extraReps;
+                    // Clamp to the track limit before the float->int cast so that a huge (or
+                    // infinite) container size cannot saturate to a negative value.
+                    numRepetitions = 1 + Math.min(MAX_GRID_TRACKS, (int) Math.floor(remainingSpace / perRepTotal));
                 }
             }
         }
 
-        // Build result with expanded repetitions
-        List<TrackSizingFunction> result = new ArrayList<>();
-        for (int i = 0; i < template.size(); i++) {
+        // Clamp the number of repetitions based on the auto-repeat's insertion point so that tracks
+        // before it are preserved and tracks after it are truncated in source order
+        // (https://www.w3.org/TR/css-grid-1/#overlarge-grids).
+        int insertionPoint = autoRepeatInsertionPoint(template, autoRepeatIndex);
+        return clampAutoRepetitionCount(insertionPoint, autoRepeat.getTrackCount(), numRepetitions);
+    }
+
+    /**
+     * The number of times the auto-repetition of a template is expanded, or 0 when the template
+     * has no {@code auto-fill}/{@code auto-fit} repetition or is invalid (GR-07 / upstream #946).
+     */
+    private int autoRepetitionCount(List<GridTemplateComponent> template, float containerSize, float gap) {
+        if (template == null || template.isEmpty()) {
+            return 0;
+        }
+        TemplateSummary summary = summarizeTemplate(template);
+        if (!summary.isValid() || summary.firstAutoRepetitionIndex() < 0) {
+            return 0;
+        }
+        int index = summary.firstAutoRepetitionIndex();
+        return computeAutoRepetitionCount(template, index, template.get(index).getRepeat(),
+            containerSize, gap, summary);
+    }
+
+    /**
+     * The number of tracks declared by the template before the auto-repetition at {@code autoRepeatIndex}.
+     * Used to clamp the auto-repetition into the limited grid while preserving source order (GR-05 / #986).
+     */
+    private static int autoRepeatInsertionPoint(List<GridTemplateComponent> template, int autoRepeatIndex) {
+        int insertionPoint = 0;
+        for (int i = 0; i < template.size() && i < autoRepeatIndex; i++) {
             GridTemplateComponent comp = template.get(i);
-            if (i == autoRepeatIndex) {
-                // Expand auto-repetition
-                for (int j = 0; j < numRepetitions; j++) {
-                    result.addAll(autoRepeat.getTracks());
-                }
-            } else if (comp.isSingle()) {
-                result.add(comp.getSingle());
-            } else if (comp.isRepeat()) {
+            if (comp.isSingle()) {
+                insertionPoint = saturatingAdd(insertionPoint, 1);
+            } else if (comp.isRepeat() && !comp.getRepeat().isAutoRepetition()) {
                 GridRepetition repeat = comp.getRepeat();
-                for (int j = 0; j < repeat.getCount(); j++) {
-                    result.addAll(repeat.getTracks());
-                }
+                insertionPoint = saturatingAdd(insertionPoint,
+                    (int) Math.min(Integer.MAX_VALUE, (long) repeat.getCount() * repeat.getTrackCount()));
             }
         }
-        return result;
+        return Math.min(insertionPoint, MAX_GRID_TRACKS);
+    }
+
+    /**
+     * Clamp an auto-repetition count into the limited grid: the tracks that follow the auto-repetition
+     * are truncated in source order, so the number of repetitions is capped by the number of tracks
+     * that remain after the insertion point (GR-05 / #986).
+     *
+     * @param insertionPoint       number of tracks declared before the auto-repetition
+     * @param tracksPerRepetition  number of tracks in a single repetition
+     * @param repetitions          the (content-sized) number of repetitions that fit in the container
+     * @return the number of repetitions to emit (0 when there is no room for any track)
+     */
+    private static int clampAutoRepetitionCount(int insertionPoint, int tracksPerRepetition, int repetitions) {
+        if (tracksPerRepetition <= 0) {
+            // A repetition with no tracks emits nothing; keep a single repetition so the template is
+            // still considered expanded rather than vanishing silently.
+            return Math.max(1, repetitions);
+        }
+        int remainingTracks = MAX_GRID_TRACKS - insertionPoint;
+        if (remainingTracks <= 0) {
+            return 0;
+        }
+        int maxRepetitions = (int) (((long) remainingTracks + tracksPerRepetition - 1) / tracksPerRepetition);
+        return Math.max(1, Math.min(repetitions, maxRepetitions));
     }
 
     /**
@@ -1458,6 +1925,10 @@ public class GridComputer {
         if (template == null || template.isEmpty()) {
             return null;
         }
+        TemplateSummary summary = summarizeTemplate(template);
+        if (!summary.isValid() || summary.firstAutoRepetitionIndex() < 0) {
+            return null;
+        }
 
         // Find auto-fit component
         GridRepetition autoFit = null;
@@ -1473,127 +1944,146 @@ public class GridComputer {
             }
             // Count tracks before auto-fit
             if (comp.isSingle()) {
-                tracksBefore++;
+                tracksBefore = saturatingAdd(tracksBefore, 1);
             } else if (comp.isRepeat()) {
                 GridRepetition repeat = comp.getRepeat();
-                tracksBefore += repeat.getCount() * repeat.getTrackCount();
+                tracksBefore = saturatingAdd(tracksBefore,
+                    (int) Math.min(Integer.MAX_VALUE, (long) repeat.getCount() * repeat.getTrackCount()));
             }
         }
+        tracksBefore = Math.min(tracksBefore, MAX_GRID_TRACKS);
 
         if (autoFit == null) {
             return null;
         }
 
-        // Calculate number of repetitions (same logic as expandAutoRepetition)
-        int numRepetitions;
-        if (Float.isNaN(containerSize) || containerSize <= 0) {
-            numRepetitions = 1;
-        } else {
-            // Calculate space per repetition
-            float perRepetitionSpace = 0f;
-            int tracksPerRepetition = autoFit.getTrackCount();
-            for (TrackSizingFunction track : autoFit.getTracks()) {
-                float val = track.getDefiniteValue(containerSize);
-                if (!Float.isNaN(val)) {
-                    perRepetitionSpace += val;
-                }
-            }
+        // Calculate number of repetitions with the same helper that expands the template, so that
+        // the collapsed range stays aligned with the expanded template (GR-05 / #986).
+        int numRepetitions = computeAutoRepetitionCount(template, autoFitIndex, autoFit, containerSize, gap, summary);
 
-            // Calculate non-repeating used space
-            float nonRepeatingUsedSpace = 0f;
-            int nonRepeatingTrackCount = 0;
-            for (int i = 0; i < template.size(); i++) {
-                if (i == autoFitIndex) continue;
-                GridTemplateComponent comp = template.get(i);
-                if (comp.isSingle()) {
-                    float val = comp.getSingle().getDefiniteValue(containerSize);
-                    if (!Float.isNaN(val)) {
-                        nonRepeatingUsedSpace += val;
-                        nonRepeatingTrackCount++;
-                    }
-                } else if (comp.isRepeat()) {
-                    GridRepetition repeat = comp.getRepeat();
-                    for (int j = 0; j < repeat.getCount(); j++) {
-                        for (TrackSizingFunction track : repeat.getTracks()) {
-                            float val = track.getDefiniteValue(containerSize);
-                            if (!Float.isNaN(val)) {
-                                nonRepeatingUsedSpace += val;
-                                nonRepeatingTrackCount++;
-                            }
-                        }
-                    }
-                }
-            }
-
-            int firstRepNonRepeatingTracks = nonRepeatingTrackCount + tracksPerRepetition;
-            float firstRepUsedSpace = nonRepeatingUsedSpace + perRepetitionSpace
-                                      + Math.max(0, firstRepNonRepeatingTracks - 1) * gap;
-
-            if (firstRepUsedSpace > containerSize) {
-                numRepetitions = 1;
-            } else {
-                float perRepGap = tracksPerRepetition * gap;
-                float perRepTotal = perRepetitionSpace + perRepGap;
-                if (perRepTotal <= 0) {
-                    numRepetitions = 1;
-                } else {
-                    float remainingSpace = containerSize - firstRepUsedSpace;
-                    int extraReps = (int) Math.floor(remainingSpace / perRepTotal);
-                    numRepetitions = 1 + extraReps;
-                }
-            }
-        }
-
-        int totalAutoFitTracks = numRepetitions * autoFit.getTrackCount();
+        int totalAutoFitTracks = (int) Math.min((long) numRepetitions * autoFit.getTrackCount(),
+            Math.max(0, MAX_GRID_TRACKS - tracksBefore));
         return new AutoFitInfo(tracksBefore, totalAutoFitTracks, autoFit.getTrackCount());
     }
 
     /**
-     * Collapse empty auto-fit tracks by setting their size to 0.
-     * Per CSS Grid spec, auto-fit tracks that don't contain any items should be collapsed.
+     * The auto-fit collapse state of one grid axis (GR-07 / upstream #946).
      *
-     * @param columnSizes   The calculated column sizes to modify
-     * @param style         The container style (to check for auto-fit)
-     * @param items         The grid items
-     * @param nodeInnerSize The container inner size
-     * @param gap           The gap between tracks
-     * @param colCounts     Track counts information
+     * @param collapsed     per-track flags: true for auto-fit tracks containing no in-flow item
+     * @param autoFitIsLast whether the auto-fit repetition reaches the end of the track list
      */
-    private void collapseEmptyAutoFitColumns(FloatList columnSizes, TaffyStyle style, List<GridItem> items,
-                                             FloatSize nodeInnerSize, float gap, TrackCounts colCounts) {
-        if (style.gridTemplateColumnsWithRepeat == null || style.gridTemplateColumnsWithRepeat.isEmpty()) {
-            return;
+    private record AutoFitCollapse(boolean[] collapsed, boolean autoFitIsLast) {}
+
+    /**
+     * Determine which auto-fit tracks of one axis are empty and therefore collapsed.
+     * <p>
+     * Per CSS Grid, every auto-fit track that contains no in-flow item is collapsed. Upstream
+     * decides this from the occupancy matrix when it initializes the track list; this port decides
+     * it from the placed items, which is equivalent because the in-flow items are exactly the
+     * items whose grid areas were marked in the matrix.
+     *
+     * @param trackCount           The number of tracks in the axis (including implicit tracks)
+     * @param template             The axis' template (to detect auto-fit), or null
+     * @param items                The in-flow grid items
+     * @param autoFitContainerSize The container size the template's auto-repeat was expanded against
+     * @param gap                  The gap between tracks in this axis
+     * @param trackCounts          Track counts information for this axis
+     * @param horizontalAxis       true for columns, false for rows
+     */
+    private AutoFitCollapse computeAutoFitCollapse(int trackCount, List<GridTemplateComponent> template,
+                                                   List<GridItem> items, float autoFitContainerSize, float gap,
+                                                   TrackCounts trackCounts, boolean horizontalAxis) {
+        boolean[] collapsed = new boolean[Math.max(0, trackCount)];
+        if (template == null || template.isEmpty() || trackCount <= 0) {
+            return new AutoFitCollapse(collapsed, false);
         }
 
-        AutoFitInfo autoFitInfo = getAutoFitInfo(style.gridTemplateColumnsWithRepeat, nodeInnerSize.width, gap);
+        AutoFitInfo autoFitInfo = getAutoFitInfo(template, autoFitContainerSize, gap);
         if (autoFitInfo == null) {
-            return;
+            return new AutoFitCollapse(collapsed, false);
         }
 
-        // Build a set of columns that contain items
-        boolean[] columnOccupied = new boolean[columnSizes.size()];
+        boolean[] trackOccupied = new boolean[trackCount];
         for (GridItem item : items) {
-            if (item.position == TaffyPosition.ABSOLUTE) {
+            if (item.position.isOutOfFlow()) {
                 continue;
             }
-            int colStart = getItemColumnWithCounts(item, 0, columnSizes.size(), colCounts);
-            int colEnd = colStart + item.columnSpan;
-            for (int col = colStart; col < colEnd && col < columnSizes.size(); col++) {
-                columnOccupied[col] = true;
+            int start = horizontalAxis
+                        ? trackCounts.ozLineToNextTrack(item.columnStart)
+                        : trackCounts.ozLineToNextTrack(item.rowStart);
+            int span = horizontalAxis ? item.columnSpan : item.rowSpan;
+            for (int track = Math.max(0, start); track < start + span && track < trackCount; track++) {
+                trackOccupied[track] = true;
             }
         }
 
-        // Collapse unoccupied auto-fit columns
-        // The auto-fit tracks are in the explicit grid region
-        int explicitStart = colCounts.negativeImplicit;
-        int autoFitStart = explicitStart + autoFitInfo.startIndex;
+        // Collapse unoccupied auto-fit tracks. The auto-fit tracks are in the explicit grid region.
+        int autoFitStart = trackCounts.negativeImplicit + autoFitInfo.startIndex;
         int autoFitEnd = autoFitStart + autoFitInfo.trackCount;
-
-        for (int col = autoFitStart; col < autoFitEnd && col < columnSizes.size(); col++) {
-            if (!columnOccupied[col]) {
-                columnSizes.set(col, 0f);
+        for (int track = Math.max(0, autoFitStart); track < autoFitEnd && track < trackCount; track++) {
+            if (!trackOccupied[track]) {
+                collapsed[track] = true;
             }
         }
+
+        // Upstream's is_last check: the auto-fit repetition is the last component of the track list.
+        return new AutoFitCollapse(collapsed, autoFitEnd >= trackCount);
+    }
+
+    /**
+     * Collapsed-aware geometry of one grid axis (GR-07 / upstream #946).
+     * <p>
+     * Upstream models gutters as tracks and collapses the gutter that follows a collapsed track.
+     * The gutter that follows a non-collapsed track therefore survives even when every track after
+     * it is collapsed; only the trailing gutter of the axis and - when the auto-fit repetition is
+     * the last component of the track list - the gutter after the last non-collapsed track are
+     * collapsed as well (upstream #946's backward pass). {@code gapAfter[i]} records the surviving
+     * gutters, which makes a collapsed run in the middle of the template keep exactly one gap
+     * before it and a collapsed run at the end of the template keep none.
+     */
+    private static final class AxisGeometry {
+        private final boolean[] collapsed;
+        private final boolean[] gapAfter;
+        private final int nonCollapsedTrackCount;
+
+        private AxisGeometry(boolean[] collapsed, boolean[] gapAfter, int nonCollapsedTrackCount) {
+            this.collapsed = collapsed;
+            this.gapAfter = gapAfter;
+            this.nonCollapsedTrackCount = nonCollapsedTrackCount;
+        }
+
+        static AxisGeometry of(boolean[] collapsed, boolean autoFitIsLast) {
+            int trackCount = collapsed.length;
+            boolean[] gapAfter = new boolean[Math.max(0, trackCount - 1)];
+            int nonCollapsedTrackCount = 0;
+            int lastNonCollapsedTrack = -1;
+            for (int i = 0; i < trackCount; i++) {
+                if (!collapsed[i]) {
+                    nonCollapsedTrackCount++;
+                    lastNonCollapsedTrack = i;
+                }
+            }
+            for (int i = 0; i < gapAfter.length; i++) {
+                gapAfter[i] = !collapsed[i];
+            }
+            if (autoFitIsLast && lastNonCollapsedTrack >= 0 && lastNonCollapsedTrack < trackCount - 1) {
+                gapAfter[lastNonCollapsedTrack] = false;
+            }
+            return new AxisGeometry(collapsed, gapAfter, nonCollapsedTrackCount);
+        }
+
+        boolean isCollapsed(int trackIndex) {
+            return trackIndex >= 0 && trackIndex < collapsed.length && collapsed[trackIndex];
+        }
+
+        boolean hasGapAfter(int trackIndex) {
+            return trackIndex >= 0 && trackIndex < gapAfter.length && gapAfter[trackIndex];
+        }
+
+        int nonCollapsedTrackCount() {
+            return nonCollapsedTrackCount;
+        }
+
     }
 
     /**
@@ -1617,101 +2107,35 @@ public class GridComputer {
     }
 
     /**
-     * Compute the number of columns (and negative implicit columns) in the grid.
-     * Returns TrackCounts with negativeImplicit, explicit, and positiveImplicit track counts.
+     * Estimates the tracks of an axis from the explicit grid and the items with a definite position in it. Placing
+     * the other items adds tracks as they are needed.
+     *
+     * @param areaTrackCount the size of {@code grid-template-areas}. Its unnamed cells are explicit tracks as well, so
+     *                       it can be larger than the template and the named areas
      */
-    private TrackCounts computeColumnCounts(List<GridItem> items, List<TrackSizingFunction> expandedCols) {
-        // Check explicit columns from expanded template (after auto-fill/auto-fit expansion)
-        int explicitCols = (expandedCols != null && !expandedCols.isEmpty()) ? expandedCols.size() : 0;
-
-        // Scan items for min (negative implicit) and max (positive implicit) positions
-        int minCol = 0;  // Minimum OriginZero position (can be negative)
-        int maxCol = explicitCols;  // Maximum OriginZero position (end of explicit grid or beyond)
-        int maxSpan = 1;  // Maximum span for auto-placed items
-
+    private static TrackCounts estimateTrackCounts(List<GridItem> items, List<TrackSizingFunction> template,
+                                                   int areaTrackCount, boolean inlineAxis) {
+        int explicit = explicitTrackCount(template, areaTrackCount);
+        int minLine = 0;
+        int maxLine = explicit;
+        int maxSpan = 0;
         for (GridItem item : items) {
-            if (item.columnStart != null) {
-                // Has definite start position
-                minCol = Math.min(minCol, item.columnStart);
-                int itemEnd = item.columnStart + item.columnSpan;
-                maxCol = Math.max(maxCol, itemEnd);
-            } else if (item.columnEnd != null) {
-                // Has definite end position but auto start
-                int itemStart = item.columnEnd - item.columnSpan;
-                minCol = Math.min(minCol, itemStart);
-                maxCol = Math.max(maxCol, item.columnEnd);
+            Integer start = inlineAxis ? item.columnStart : item.rowStart;
+            Integer end = inlineAxis ? item.columnEnd : item.rowEnd;
+            int span = item.span(inlineAxis);
+            if (start != null) {
+                minLine = Math.min(minLine, start);
+                maxLine = Math.max(maxLine, clampOzLine((long) start + span));
+            } else if (end != null) {
+                minLine = Math.min(minLine, clampOzLine((long) end - span));
+                maxLine = Math.max(maxLine, end);
             } else {
-                // Fully auto - track max span for later
-                maxSpan = Math.max(maxSpan, item.columnSpan);
+                maxSpan = Math.max(maxSpan, clampGridSpan(span));
             }
         }
-
-        // Compute negative implicit tracks (for items positioned before line 0)
-        int negativeImplicit = minCol < 0 ? -minCol : 0;
-
-        // Compute positive implicit tracks (for items positioned after explicit grid)
-        int positiveImplicit = maxCol > explicitCols ? maxCol - explicitCols : 0;
-
-        // Note: We do NOT estimate extra tracks for auto-placed items here.
-        // The auto-placement algorithm will dynamically expand the grid as needed.
-        // This matches Rust's compute_grid_size_estimate behavior.
-
-        // Ensure we have enough tracks for the max span of any indefinitely placed item
-        int totalTracks = negativeImplicit + explicitCols + positiveImplicit;
-        if (totalTracks < maxSpan) {
-            positiveImplicit = maxSpan - negativeImplicit - explicitCols;
-        }
-
-        return new TrackCounts(negativeImplicit, explicitCols, positiveImplicit);
-    }
-
-    /**
-     * Compute the number of rows (and negative implicit rows) in the grid.
-     * Returns TrackCounts with negativeImplicit, explicit, and positiveImplicit track counts.
-     * <p>
-     * Note: This only estimates based on explicitly positioned items and their spans.
-     * Auto-placed items will cause dynamic expansion during the auto-placement algorithm.
-     * This matches Rust's compute_grid_size_estimate behavior.
-     */
-    private TrackCounts computeRowCounts(List<GridItem> items, List<TrackSizingFunction> expandedRows) {
-        // Check explicit rows from expanded template (after auto-fill/auto-fit expansion)
-        int explicitRows = (expandedRows != null && !expandedRows.isEmpty()) ? expandedRows.size() : 0;
-
-        // Scan items for min (negative implicit) and max (positive implicit) positions
-        int minRow = 0;
-        int maxRow = explicitRows;
-        int maxSpan = 1;
-
-        for (GridItem item : items) {
-            if (item.rowStart != null) {
-                minRow = Math.min(minRow, item.rowStart);
-                int itemEnd = item.rowStart + item.rowSpan;
-                maxRow = Math.max(maxRow, itemEnd);
-            } else if (item.rowEnd != null) {
-                int itemStart = item.rowEnd - item.rowSpan;
-                minRow = Math.min(minRow, itemStart);
-                maxRow = Math.max(maxRow, item.rowEnd);
-            } else {
-                // Fully auto - track max span for later
-                maxSpan = Math.max(maxSpan, item.rowSpan);
-            }
-        }
-
-        // Compute negative and positive implicit tracks
-        int negativeImplicit = minRow < 0 ? -minRow : 0;
-        int positiveImplicit = maxRow > explicitRows ? maxRow - explicitRows : 0;
-
-        // Note: We do NOT estimate extra tracks for auto-placed items here.
-        // The auto-placement algorithm will dynamically expand the grid as needed.
-        // This matches Rust's compute_grid_size_estimate behavior.
-
-        // Ensure we have enough tracks for the max span of any indefinitely placed item
-        int totalTracks = negativeImplicit + explicitRows + positiveImplicit;
-        if (totalTracks < maxSpan) {
-            positiveImplicit = maxSpan - negativeImplicit - explicitRows;
-        }
-
-        return new TrackCounts(negativeImplicit, explicitRows, positiveImplicit);
+        minLine = Math.max(minLine, MIN_OZ_LINE);
+        maxLine = Math.min(Math.max(maxLine, minLine + maxSpan), MAX_OZ_LINE);
+        return new TrackCounts(-minLine, explicit, maxLine - explicit);
     }
 
     /**
@@ -1719,208 +2143,177 @@ public class GridComputer {
      * Supports both sparse (default) and dense packing algorithms.
      * CSS Grid Specification: 8.5. Grid Item Placement Algorithm
      * <p>
-     * For ROW flow:
-     * - primary axis = column (horizontal, items flow across columns first)
-     * - secondary axis = row (vertical)
+     * This mirrors upstream taffy's placement pass (GR-13): the occupancy matrix is a sparse
+     * per-track interval list, a collision makes the search jump past the whole colliding interval
+     * (upstream #1038), and sparse packing continues after the last auto-placed item that starts in
+     * the same secondary-axis track (upstream #1263) instead of restarting from the grid start.
      * <p>
-     * For COLUMN flow:
-     * - primary axis = row (vertical, items flow down rows first)
-     * - secondary axis = column (horizontal)
-     * <p>
-     * Processing order:
-     * 1. Items with definite positions in both axes
-     * 2. Items with definite position only in SECONDARY axis (row for row flow, column for column flow)
-     * 3. Items with secondary axis NOT definite (including those with only primary definite, and fully auto)
-     * <p>
-     * The occupancy matrix uses 0-based indices where 0 is the first track in the implicit grid.
-     * We use TrackCounts to convert between OriginZero coordinates and matrix indices.
-     * <p>
-     * This implementation uses a CellOccupancyMatrix that can dynamically expand as needed.
+     * For ROW flow the primary axis is the column axis (items flow across columns first); for
+     * COLUMN flow the primary axis is the row axis.
      */
     private void autoPlaceItems(List<GridItem> items, GridAutoFlow autoFlow,
                                 TrackCounts colCounts, TrackCounts rowCounts) {
         boolean isDense = autoFlow != null && autoFlow.isDense();
         boolean isRowFlow = autoFlow == null || autoFlow.isRow();
 
-        // Create a dynamically expanding occupancy matrix
         CellOccupancyMatrix matrix = new CellOccupancyMatrix(colCounts, rowCounts);
 
-        // Step 1: Place items with definite positions in both axes
+        // Step 1: Place items with definite positions in both axes. These are definitely placed and
+        // do not advance any sparse placement cursor (upstream CellOccupancyState::DefinitelyPlaced).
         for (GridItem item : items) {
             if (item.columnStart != null && item.rowStart != null) {
-                matrix.markArea(item.columnStart, item.rowStart, item.columnSpan, item.rowSpan);
+                place(matrix, item, item.columnStart, item.rowStart, isRowFlow, false);
             }
         }
 
-        // Step 2: Place items with definite SECONDARY axis position only
-        // For row flow: secondary=row -> items with definite row but auto column
-        // For column flow: secondary=column -> items with definite column but auto row
+        // Step 2: Place the remaining items with a definite secondary-axis position. The primary
+        // search starts at the sparse cursor of that secondary track (or at the start of the
+        // implicit grid for dense packing) and jumps over colliding intervals.
         for (GridItem item : items) {
             if (item.columnStart != null && item.rowStart != null) {
                 continue; // Already placed in step 1
             }
-
-            int colSpan = item.columnSpan;
-            int rowSpan = item.rowSpan;
-
             if (isRowFlow) {
-                // For row flow: secondary axis = row
-                // Handle items with definite row but auto column
-                if (item.rowStart != null) {
-                    int rowStartOz = item.rowStart;
-                    int[] result = matrix.findEmptyAreaInRow(rowStartOz, colSpan, rowSpan);
-                    if (result != null) {
-                        item.columnStart = result[0];
-                        matrix.markArea(item.columnStart, rowStartOz, colSpan, rowSpan);
-                    } else {
-                        // Expand grid and place at end
-                        item.columnStart = matrix.colCounts.positiveImplicitEndLine();
-                        matrix.markArea(item.columnStart, rowStartOz, colSpan, rowSpan);
-                    }
+                if (item.rowStart == null) {
+                    continue; // The secondary (row) axis is not definite
                 }
+                int secondaryStart = item.rowStart;
+                int secondaryEnd = secondaryStart + item.rowSpan;
+                int primaryStart = isDense
+                                   ? matrix.implicitStartLine(true)
+                                   : matrix.autoPlacementCursor(true, secondaryStart);
+                if (primaryStart == NO_CURSOR) {
+                    primaryStart = matrix.implicitStartLine(true);
+                }
+                while (true) {
+                    int primaryEnd = primaryStart + item.columnSpan;
+                    int jump = matrix.lineAreaCollisionJump(true, primaryStart, primaryEnd,
+                        secondaryStart, secondaryEnd);
+                    if (jump == NO_COLLISION) {
+                        break;
+                    }
+                    primaryStart = jump;
+                }
+                place(matrix, item, primaryStart, secondaryStart, true, true);
             } else {
-                // For column flow: secondary axis = column
-                // Handle items with definite column but auto row
-                if (item.columnStart != null) {
-                    int colStartOz = item.columnStart;
-                    int[] result = matrix.findEmptyAreaInColumn(colStartOz, colSpan, rowSpan);
-                    if (result != null) {
-                        item.rowStart = result[0];
-                        matrix.markArea(colStartOz, item.rowStart, colSpan, rowSpan);
-                    } else {
-                        // Expand grid and place at end
-                        item.rowStart = matrix.rowCounts.positiveImplicitEndLine();
-                        matrix.markArea(colStartOz, item.rowStart, colSpan, rowSpan);
-                    }
+                if (item.columnStart == null) {
+                    continue; // The secondary (column) axis is not definite
                 }
+                int secondaryStart = item.columnStart;
+                int secondaryEnd = secondaryStart + item.columnSpan;
+                int primaryStart = isDense
+                                   ? matrix.implicitStartLine(false)
+                                   : matrix.autoPlacementCursor(false, secondaryStart);
+                if (primaryStart == NO_CURSOR) {
+                    primaryStart = matrix.implicitStartLine(false);
+                }
+                while (true) {
+                    int primaryEnd = primaryStart + item.rowSpan;
+                    int jump = matrix.lineAreaCollisionJump(false, primaryStart, primaryEnd,
+                        secondaryStart, secondaryEnd);
+                    if (jump == NO_COLLISION) {
+                        break;
+                    }
+                    primaryStart = jump;
+                }
+                place(matrix, item, secondaryStart, primaryStart, false, true);
             }
         }
 
-        // Step 3: Place items with secondary axis NOT definite (in DOM order)
-        // This includes items with only primary axis definite, and fully auto items
-        // For row flow: secondary=row, so process items where row is NOT definite
-        // For column flow: secondary=column, so process items where column is NOT definite
-        int autoPrimaryIdx = 0;  // Current position in primary axis
-        int autoSecondaryIdx = 0;  // Current position in secondary axis
+        // Step 3/4: Position the remaining items (secondary axis indefinite) in document order.
+        int primaryStartLine = matrix.implicitStartLine(isRowFlow);
+        int secondaryStartLine = matrix.implicitStartLine(!isRowFlow);
+        int primaryIdx = primaryStartLine;
+        int secondaryIdx = secondaryStartLine;
 
         for (GridItem item : items) {
-            if (item.columnStart != null && item.rowStart != null) {
-                // Already positioned
-                continue;
+            boolean secondaryDefinite = isRowFlow ? item.rowStart != null : item.columnStart != null;
+            if (secondaryDefinite) {
+                continue; // Already placed in steps 1-2
             }
 
-            // Check if secondary axis is already definite (already handled in step 2)
-            if (isRowFlow && item.rowStart != null) {
-                continue; // Row is definite, was handled in step 2
-            }
-            if (!isRowFlow && item.columnStart != null) {
-                continue; // Column is definite, was handled in step 2
-            }
+            int primarySpanCount = isRowFlow ? item.columnSpan : item.rowSpan;
+            int secondarySpanCount = isRowFlow ? item.rowSpan : item.columnSpan;
+            boolean primaryDefinite = isRowFlow ? item.columnStart != null : item.rowStart != null;
 
-            int colSpan = item.columnSpan;
-            int rowSpan = item.rowSpan;
+            int placedPrimaryStart;
+            int placedSecondaryStart;
 
-            // For row flow: primary axis = column
-            // For column flow: primary axis = row
-            if (isRowFlow) {
-                // Check if primary (column) is definite
-                if (item.columnStart != null) {
-                    // Primary (column) definite, secondary (row) auto
-                    int colStartOz = item.columnStart;
-                    int[] result = matrix.findEmptyAreaInColumn(colStartOz, colSpan, rowSpan);
-                    if (result != null) {
-                        item.rowStart = result[0];
-                        matrix.markArea(colStartOz, item.rowStart, colSpan, rowSpan);
-                    } else {
-                        // Expand grid and place at end
-                        item.rowStart = matrix.rowCounts.positiveImplicitEndLine();
-                        matrix.markArea(colStartOz, item.rowStart, colSpan, rowSpan);
-                    }
-                } else {
-                    // Fully auto - search row by row, column by column
-                    // For row flow: iterate columns first (primary), then rows (secondary)
-                    int startRow = isDense ? 0 : autoSecondaryIdx;
-                    int startCol = isDense ? 0 : autoPrimaryIdx;
-
-                    int[] result = matrix.findEmptyArea(isRowFlow, startCol, startRow, colSpan, rowSpan, isDense);
-                    if (result != null) {
-                        item.columnStart = result[0];
-                        item.rowStart = result[1];
-                        matrix.markArea(item.columnStart, item.rowStart, colSpan, rowSpan);
-                        if (!isDense) {
-                            // Update cursor - for row flow, advance along columns then rows
-                            autoPrimaryIdx = result[0] + colSpan;
-                            autoSecondaryIdx = result[1];
-                            if (autoPrimaryIdx >= matrix.colCounts.len()) {
-                                autoPrimaryIdx = 0;
-                                autoSecondaryIdx++;
-                            }
-                        }
-                    } else {
-                        // Place at new row at end of grid
-                        int newRowStart = matrix.rowCounts.positiveImplicitEndLine();
-                        item.columnStart = 0;
-                        item.rowStart = newRowStart;
-                        matrix.markArea(item.columnStart, item.rowStart, colSpan, rowSpan);
-                        if (!isDense) {
-                            autoPrimaryIdx = colSpan;
-                            autoSecondaryIdx = newRowStart;
-                            if (autoPrimaryIdx >= matrix.colCounts.len()) {
-                                autoPrimaryIdx = 0;
-                                autoSecondaryIdx++;
-                            }
-                        }
-                    }
+            if (primaryDefinite) {
+                // The primary axis position is definite, so the search walks the secondary axis.
+                placedPrimaryStart = isRowFlow ? item.columnStart : item.rowStart;
+                if (!isDense && placedPrimaryStart < primaryIdx) {
+                    // Sparse packing: an item before the current primary position moves on to the
+                    // next secondary track (upstream #1263).
+                    secondaryIdx = secondaryIdx + 1;
                 }
+                while (true) {
+                    int secondaryEnd = secondaryIdx + secondarySpanCount;
+                    int primaryEnd = placedPrimaryStart + primarySpanCount;
+                    // The search's primary axis is the item's secondary axis, and the item's
+                    // definite primary span is the search's secondary span.
+                    int jump = matrix.lineAreaCollisionJump(!isRowFlow,
+                        secondaryIdx, secondaryEnd, placedPrimaryStart, primaryEnd);
+                    if (jump == NO_COLLISION) {
+                        break;
+                    }
+                    secondaryIdx = jump;
+                }
+                placedSecondaryStart = secondaryIdx;
             } else {
-                // Column flow: primary axis = row
-                if (item.rowStart != null) {
-                    // Primary (row) definite, secondary (column) auto
-                    int rowStartOz = item.rowStart;
-                    int[] result = matrix.findEmptyAreaInRow(rowStartOz, colSpan, rowSpan);
-                    if (result != null) {
-                        item.columnStart = result[0];
-                        matrix.markArea(item.columnStart, rowStartOz, colSpan, rowSpan);
-                    } else {
-                        // Expand grid and place at end
-                        item.columnStart = matrix.colCounts.positiveImplicitEndLine();
-                        matrix.markArea(item.columnStart, rowStartOz, colSpan, rowSpan);
-                    }
-                } else {
-                    // Fully auto - for column flow: iterate rows first (primary), then columns (secondary)
-                    int startCol = isDense ? 0 : autoSecondaryIdx;
-                    int startRow = isDense ? 0 : autoPrimaryIdx;
-
-                    int[] result = matrix.findEmptyArea(isRowFlow, startCol, startRow, colSpan, rowSpan, isDense);
-                    if (result != null) {
-                        item.columnStart = result[0];
-                        item.rowStart = result[1];
-                        matrix.markArea(item.columnStart, item.rowStart, colSpan, rowSpan);
-                        if (!isDense) {
-                            // Update cursor - for column flow, advance along rows then columns
-                            autoPrimaryIdx = result[1] + rowSpan;
-                            autoSecondaryIdx = result[0];
-                            if (autoPrimaryIdx >= matrix.rowCounts.len()) {
-                                autoPrimaryIdx = 0;
-                                autoSecondaryIdx++;
-                            }
+                // Both axes indefinite: walk the primary axis, wrapping to the next secondary track
+                // once the primary span leaves the implicit grid.
+                boolean spansAllPrimaryTracks = primarySpanCount >= matrix.primaryTrackCount(isRowFlow);
+                while (true) {
+                    int primaryEnd = primaryIdx + primarySpanCount;
+                    int secondaryEnd = secondaryIdx + secondarySpanCount;
+                    if (primaryEnd > matrix.primaryImplicitEndLine(isRowFlow)) {
+                        if (primaryIdx == primaryStartLine) {
+                            // The span cannot fit even at the grid start (the limited-grid clamping
+                            // truncated the grid): place it here and let track clamping truncate
+                            // the placement.
+                            break;
                         }
-                    } else {
-                        // Place at new column at end of grid
-                        int newColStart = matrix.colCounts.positiveImplicitEndLine();
-                        item.columnStart = newColStart;
-                        item.rowStart = 0;
-                        matrix.markArea(item.columnStart, item.rowStart, colSpan, rowSpan);
-                        if (!isDense) {
-                            autoPrimaryIdx = rowSpan;
-                            autoSecondaryIdx = newColStart;
-                            if (autoPrimaryIdx >= matrix.rowCounts.len()) {
-                                autoPrimaryIdx = 0;
-                                autoSecondaryIdx++;
-                            }
+                        secondaryIdx = secondaryIdx + 1;
+                        primaryIdx = primaryStartLine;
+                        continue;
+                    }
+                    if (spansAllPrimaryTracks) {
+                        // An item spanning every primary track only fits in a stripe of entirely
+                        // empty tracks, so jump past every non-empty secondary track.
+                        int jump = matrix.occupiedTrackJump(!isRowFlow, secondaryIdx, secondaryEnd);
+                        if (jump != NO_COLLISION) {
+                            secondaryIdx = jump;
+                            primaryIdx = primaryStartLine;
+                            continue;
                         }
                     }
+                    int jump = matrix.lineAreaCollisionJump(isRowFlow, primaryIdx, primaryEnd,
+                        secondaryIdx, secondaryEnd);
+                    if (jump != NO_COLLISION) {
+                        primaryIdx = jump;
+                        continue;
+                    }
+                    break;
                 }
+                placedPrimaryStart = primaryIdx;
+                placedSecondaryStart = secondaryIdx;
+            }
+
+            if (isRowFlow) {
+                place(matrix, item, placedPrimaryStart, placedSecondaryStart, true, true);
+            } else {
+                place(matrix, item, placedSecondaryStart, placedPrimaryStart, false, true);
+            }
+
+            // Upstream: dense packing resets the search to the grid start; sparse packing continues
+            // after the placed item (the next item starts at the primary end in the same track).
+            if (isDense) {
+                primaryIdx = primaryStartLine;
+                secondaryIdx = secondaryStartLine;
+            } else {
+                primaryIdx = placedPrimaryStart + primarySpanCount;
+                secondaryIdx = placedSecondaryStart;
             }
         }
 
@@ -1930,2673 +2323,683 @@ public class GridComputer {
     }
 
     /**
+     * Records the placement of an item, clamped into the limited grid
+     * (https://www.w3.org/TR/css-grid-1/#overlarge-grids).
+     */
+    private static void place(CellOccupancyMatrix matrix, GridItem item, int columnStart, int rowStart,
+                              boolean isRowFlow, boolean autoPlaced) {
+        item.columnStart = Math.min(clampOzLine(columnStart), MAX_OZ_LINE - 1);
+        item.rowStart = Math.min(clampOzLine(rowStart), MAX_OZ_LINE - 1);
+        item.columnSpan = Math.max(clampOzLine((long) columnStart + item.columnSpan) - item.columnStart, 1);
+        item.rowSpan = Math.max(clampOzLine((long) rowStart + item.rowSpan) - item.rowStart, 1);
+        matrix.markArea(item.columnStart, item.rowStart, item.columnSpan, item.rowSpan, isRowFlow, autoPlaced);
+    }
+
+    /**
+     * A run of occupied cells within a single track of the cell occupancy matrix (upstream
+     * {@code OccupiedInterval}). The range is in OriginZero line coordinates along the track: for a
+     * row track it spans column lines and for a column track it spans row lines. The intervals of
+     * one track are sorted and disjoint, and touching intervals are merged so that a run of
+     * adjacent occupied cells is stored as one interval (upstream #1015/#1263).
+     */
+    private static final class TrackIntervals {
+        private static final int[] EMPTY = new int[0];
+
+        /** Pairs of (start, end) OriginZero lines, sorted and disjoint. */
+        private int[] ranges = EMPTY;
+        private int intervalCount;
+        /** Furthest end line of an auto-placed item starting in this track, or {@link #NO_CURSOR}. */
+        private int autoPlacementCursor = NO_CURSOR;
+
+        boolean isEmpty() {
+            return intervalCount == 0;
+        }
+
+        /** Add the union of the passed range to the sorted, disjoint interval list. */
+        void paint(int start, int end) {
+            if (start >= end) {
+                return;
+            }
+            if (intervalCount == 0) {
+                push(start, end);
+                return;
+            }
+            // Fast path: the range lies entirely after all existing intervals. This is the common
+            // case because placement queries and paints mostly advance forwards.
+            int lastEnd = ranges[2 * intervalCount - 1];
+            if (lastEnd <= start) {
+                if (lastEnd == start) {
+                    ranges[2 * intervalCount - 1] = end;
+                } else {
+                    push(start, end);
+                }
+                return;
+            }
+
+            // Rare path: rebuild the list, merging every overlapping or touching interval.
+            int[] result = new int[ranges.length + 2];
+            int resultCount = 0;
+            int index = 0;
+            while (index < intervalCount && ranges[2 * index + 1] < start) {
+                result[2 * resultCount] = ranges[2 * index];
+                result[2 * resultCount + 1] = ranges[2 * index + 1];
+                resultCount++;
+                index++;
+            }
+            int mergedStart = start;
+            int mergedEnd = end;
+            while (index < intervalCount && ranges[2 * index] <= mergedEnd) {
+                mergedStart = Math.min(mergedStart, ranges[2 * index]);
+                mergedEnd = Math.max(mergedEnd, ranges[2 * index + 1]);
+                index++;
+            }
+            result[2 * resultCount] = mergedStart;
+            result[2 * resultCount + 1] = mergedEnd;
+            resultCount++;
+            while (index < intervalCount) {
+                result[2 * resultCount] = ranges[2 * index];
+                result[2 * resultCount + 1] = ranges[2 * index + 1];
+                resultCount++;
+                index++;
+            }
+            ranges = result;
+            intervalCount = resultCount;
+        }
+
+        private void push(int start, int end) {
+            if (2 * (intervalCount + 1) > ranges.length) {
+                int[] grown = new int[Math.max(4, ranges.length * 2)];
+                System.arraycopy(ranges, 0, grown, 0, 2 * intervalCount);
+                ranges = grown;
+            }
+            ranges[2 * intervalCount] = start;
+            ranges[2 * intervalCount + 1] = end;
+            intervalCount++;
+        }
+
+        /**
+         * The extremal occupied cell of the interval a forward search along the track collides with
+         * last: the end of the last overlapping interval (upstream #1038 {@code collision_extent}).
+         * Returns {@link #NO_COLLISION} when the range is entirely unoccupied.
+         */
+        int collisionExtent(int rangeStart, int rangeEnd) {
+            for (int index = intervalCount - 1; index >= 0; index--) {
+                int intervalEnd = ranges[2 * index + 1];
+                if (intervalEnd <= rangeStart) {
+                    break;
+                }
+                if (ranges[2 * index] < rangeEnd) {
+                    return intervalEnd - 1;
+                }
+            }
+            return NO_COLLISION;
+        }
+
+        void advanceAutoPlacementCursor(int primaryEnd) {
+            autoPlacementCursor = Math.max(autoPlacementCursor, primaryEnd);
+        }
+    }
+
+    /**
      * A dynamically-expanding cell occupancy matrix for grid auto-placement.
-     * This mirrors Rust's CellOccupancyMatrix behavior.
+     * <p>
+     * Occupancy is stored sparsely as per-track interval lists in both orientations (a row track
+     * keeps the occupied column intervals and a column track the occupied row intervals), so memory
+     * usage is proportional to the number of placed items rather than to the number of grid cells
+     * (upstream #1015). Extending the grid only grows the per-track reference arrays; interval
+     * contents are stored in OriginZero coordinates and therefore do not need to be copied.
+     * <p>
+     * Search helpers mirror upstream: {@link #lineAreaCollisionJump} returns the first primary-axis
+     * position past all colliding intervals (upstream #1038) and {@link #occupiedTrackJump} skips
+     * non-empty secondary tracks for items spanning the whole primary axis. Sparse placement
+     * cursors are stored per secondary track, separately from the occupancy intervals (upstream
+     * #1263).
      */
     private static class CellOccupancyMatrix {
         TrackCounts colCounts;
         TrackCounts rowCounts;
-        boolean[][] cells;  // [row][col] in matrix coordinates
+        /** For each row track: the occupied intervals within that row (in column coordinates). */
+        TrackIntervals[] rowIntervals;
+        /** For each column track: the occupied intervals within that column (in row coordinates). */
+        TrackIntervals[] columnIntervals;
 
         CellOccupancyMatrix(TrackCounts colCounts, TrackCounts rowCounts) {
             this.colCounts = new TrackCounts(colCounts);
             this.rowCounts = new TrackCounts(rowCounts);
-            this.cells = new boolean[rowCounts.len()][colCounts.len()];
+            this.rowIntervals = new TrackIntervals[this.rowCounts.len()];
+            this.columnIntervals = new TrackIntervals[this.colCounts.len()];
+        }
+
+        private TrackIntervals rowTrack(int index) {
+            TrackIntervals intervals = rowIntervals[index];
+            if (intervals == null) {
+                intervals = new TrackIntervals();
+                rowIntervals[index] = intervals;
+            }
+            return intervals;
+        }
+
+        private TrackIntervals columnTrack(int index) {
+            TrackIntervals intervals = columnIntervals[index];
+            if (intervals == null) {
+                intervals = new TrackIntervals();
+                columnIntervals[index] = intervals;
+            }
+            return intervals;
         }
 
         /**
-         * Convert OriginZero column to matrix index.
-         */
-        private int colToIndex(int ozCol) {
-            return colCounts.ozLineToNextTrack(ozCol);
-        }
-
-        /**
-         * Convert OriginZero row to matrix index.
-         */
-        private int rowToIndex(int ozRow) {
-            return rowCounts.ozLineToNextTrack(ozRow);
-        }
-
-        /**
-         * Convert matrix column index to OriginZero.
-         */
-        private int indexToCol(int idx) {
-            return colCounts.trackToOzLine(idx);
-        }
-
-        /**
-         * Convert matrix row index to OriginZero.
-         */
-        private int indexToRow(int idx) {
-            return rowCounts.trackToOzLine(idx);
-        }
-
-        /**
-         * Expand the matrix to fit the given OriginZero range.
+         * Expand the track lists (potentially in all four directions) so that the passed area fits.
+         * The expansion is clamped into the limited grid (GR-05 / #986) so that pathological
+         * placements cannot allocate an unbounded number of tracks.
          */
         private void expandToFit(int ozColStart, int ozRowStart, int colSpan, int rowSpan) {
-            int ozColEnd = ozColStart + colSpan;
-            int ozRowEnd = ozRowStart + rowSpan;
+            long ozColEnd = (long) ozColStart + colSpan;
+            long ozRowEnd = (long) ozRowStart + rowSpan;
 
-            // Calculate required expansion
-            int reqNegCols = Math.max(-ozColStart - colCounts.negativeImplicit, 0);
-            int reqPosCols = Math.max(ozColEnd - (colCounts.explicit + colCounts.positiveImplicit), 0);
-            int reqNegRows = Math.max(-ozRowStart - rowCounts.negativeImplicit, 0);
-            int reqPosRows = Math.max(ozRowEnd - (rowCounts.explicit + rowCounts.positiveImplicit), 0);
+            int reqNegCols = (int) Math.max(-(long) ozColStart - colCounts.negativeImplicit, 0);
+            int reqPosCols = (int) Math.max(ozColEnd - (colCounts.explicit + colCounts.positiveImplicit), 0);
+            int reqNegRows = (int) Math.max(-(long) ozRowStart - rowCounts.negativeImplicit, 0);
+            int reqPosRows = (int) Math.max(ozRowEnd - (rowCounts.explicit + rowCounts.positiveImplicit), 0);
+
+            reqNegCols = Math.min(reqNegCols, Math.max(0, MAX_GRID_TRACKS - colCounts.negativeImplicit));
+            reqNegRows = Math.min(reqNegRows, Math.max(0, MAX_GRID_TRACKS - rowCounts.negativeImplicit));
+            reqPosCols = Math.min(reqPosCols,
+                Math.max(0, MAX_OZ_LINE - (colCounts.explicit + colCounts.positiveImplicit)));
+            reqPosRows = Math.min(reqPosRows,
+                Math.max(0, MAX_OZ_LINE - (rowCounts.explicit + rowCounts.positiveImplicit)));
 
             if (reqNegCols == 0 && reqPosCols == 0 && reqNegRows == 0 && reqPosRows == 0) {
-                return;  // No expansion needed
+                return; // No expansion needed
             }
 
-            int oldNumCols = colCounts.len();
-            int oldNumRows = rowCounts.len();
-            int newNumCols = oldNumCols + reqNegCols + reqPosCols;
-            int newNumRows = oldNumRows + reqNegRows + reqPosRows;
-
-            boolean[][] newCells = new boolean[newNumRows][newNumCols];
-
-            // Copy old cells to new matrix, offset by negative expansions
-            for (int r = 0; r < oldNumRows; r++) {
-                if (oldNumCols >= 0)
-                    System.arraycopy(cells[r], 0, newCells[r + reqNegRows], reqNegCols, oldNumCols);
-            }
-
-            cells = newCells;
+            rowIntervals = expandTrackList(rowIntervals, reqNegRows, reqPosRows);
+            columnIntervals = expandTrackList(columnIntervals, reqNegCols, reqPosCols);
             colCounts.negativeImplicit += reqNegCols;
             colCounts.positiveImplicit += reqPosCols;
             rowCounts.negativeImplicit += reqNegRows;
             rowCounts.positiveImplicit += reqPosRows;
         }
 
+        private static TrackIntervals[] expandTrackList(TrackIntervals[] tracks, int negative, int positive) {
+            if (negative == 0 && positive == 0) {
+                return tracks;
+            }
+            TrackIntervals[] expanded = new TrackIntervals[tracks.length + negative + positive];
+            System.arraycopy(tracks, 0, expanded, negative, tracks.length);
+            return expanded;
+        }
+
         /**
-         * Mark an area as occupied, expanding the matrix if needed.
+         * Mark an area as occupied, expanding the track lists when needed. For auto-placed items
+         * the sparse cursor of the starting secondary track advances to the item's primary end
+         * (upstream #1263); definitely placed items do not advance any cursor.
          */
-        void markArea(int ozColStart, int ozRowStart, int colSpan, int rowSpan) {
+        void markArea(int ozColStart, int ozRowStart, int colSpan, int rowSpan,
+                      boolean isRowFlow, boolean autoPlaced) {
             expandToFit(ozColStart, ozRowStart, colSpan, rowSpan);
 
-            int colIdx = colToIndex(ozColStart);
-            int rowIdx = rowToIndex(ozRowStart);
+            // Clamp the marked range to the tracks that actually exist so that a placement clamped
+            // into the limited grid cannot write outside the track arrays.
+            int colStartIndex = Math.max(0, colCounts.ozLineToNextTrack(ozColStart));
+            int rowStartIndex = Math.max(0, rowCounts.ozLineToNextTrack(ozRowStart));
+            int colEndIndex = Math.min(columnIntervals.length,
+                (int) Math.min(Integer.MAX_VALUE, (long) colCounts.ozLineToNextTrack(ozColStart) + colSpan));
+            int rowEndIndex = Math.min(rowIntervals.length,
+                (int) Math.min(Integer.MAX_VALUE, (long) rowCounts.ozLineToNextTrack(ozRowStart) + rowSpan));
+            if (colStartIndex >= colEndIndex || rowStartIndex >= rowEndIndex) {
+                return;
+            }
 
-            for (int r = rowIdx; r < rowIdx + rowSpan; r++) {
-                for (int c = colIdx; c < colIdx + colSpan; c++) {
-                    cells[r][c] = true;
+            int colOzStart = colCounts.trackToOzLine(colStartIndex);
+            int colOzEnd = colCounts.trackToOzLine(colEndIndex - 1) + 1;
+            int rowOzStart = rowCounts.trackToOzLine(rowStartIndex);
+            int rowOzEnd = rowCounts.trackToOzLine(rowEndIndex - 1) + 1;
+
+            if (autoPlaced) {
+                if (isRowFlow) {
+                    int end = clampOzLine((long) ozColStart + colSpan);
+                    rowTrack(rowStartIndex).advanceAutoPlacementCursor(end);
+                } else {
+                    int end = clampOzLine((long) ozRowStart + rowSpan);
+                    columnTrack(colStartIndex).advanceAutoPlacementCursor(end);
                 }
+            }
+
+            for (int row = rowStartIndex; row < rowEndIndex; row++) {
+                rowTrack(row).paint(colOzStart, colOzEnd);
+            }
+            for (int column = colStartIndex; column < colEndIndex; column++) {
+                columnTrack(column).paint(rowOzStart, rowOzEnd);
             }
         }
 
-        /**
-         * Check if an area is available (all cells unoccupied).
-         */
-        private boolean isAreaAvailable(int colIdx, int rowIdx, int colSpan, int rowSpan) {
-            int numCols = colCounts.len();
-            int numRows = rowCounts.len();
+        /** The start line of the implicit grid along the flow's primary axis. */
+        int implicitStartLine(boolean isRowFlow) {
+            return (isRowFlow ? colCounts : rowCounts).implicitStartLine();
+        }
 
-            if (colIdx < 0 || rowIdx < 0 || colIdx + colSpan > numCols || rowIdx + rowSpan > numRows) {
-                return false;
-            }
+        /** The end line of the implicit grid along the flow's primary axis. */
+        int primaryImplicitEndLine(boolean isRowFlow) {
+            return (isRowFlow ? colCounts : rowCounts).implicitEndLine();
+        }
 
-            for (int r = rowIdx; r < rowIdx + rowSpan; r++) {
-                for (int c = colIdx; c < colIdx + colSpan; c++) {
-                    if (cells[r][c]) return false;
-                }
-            }
-            return true;
+        /** The number of tracks along the flow's primary axis. */
+        int primaryTrackCount(boolean isRowFlow) {
+            return (isRowFlow ? colCounts : rowCounts).len();
         }
 
         /**
-         * Find an empty area in a specific row (for items with definite row).
-         * Returns [ozColStart] or null if not found within current grid.
+         * The sparse placement cursor of the secondary-axis track starting at the passed line, or
+         * {@link #NO_CURSOR} when no auto-placed item starts there (upstream #1263
+         * {@code auto_placement_cursor}).
          */
-        int[] findEmptyAreaInRow(int ozRowStart, int colSpan, int rowSpan) {
-            int rowIdx = rowToIndex(ozRowStart);
-            int numCols = colCounts.len();
-
-            for (int c = 0; c <= numCols - colSpan; c++) {
-                if (isAreaAvailable(c, rowIdx, colSpan, rowSpan)) {
-                    return new int[]{indexToCol(c)};
-                }
+        int autoPlacementCursor(boolean isRowFlow, int secondaryStart) {
+            TrackIntervals[] tracks = isRowFlow ? rowIntervals : columnIntervals;
+            TrackCounts counts = isRowFlow ? rowCounts : colCounts;
+            int index = counts.ozLineToNextTrack(secondaryStart);
+            if (index < 0 || index >= tracks.length || tracks[index] == null) {
+                return NO_CURSOR;
             }
-            return null;
+            return tracks[index].autoPlacementCursor;
         }
 
         /**
-         * Find an empty area in a specific column (for items with definite column).
-         * Returns [ozRowStart] or null if not found within current grid.
+         * Check an area for occupied cells and return the next primary-axis search position that is
+         * not guaranteed to collide, or {@link #NO_COLLISION} when the area is entirely free
+         * (upstream #1038 {@code line_area_collision_jump}). The jump is past the end of the last
+         * colliding interval rather than just past the queried area, which is what keeps the search
+         * linear in the number of occupied intervals instead of quadratic in the track count.
          */
-        int[] findEmptyAreaInColumn(int ozColStart, int colSpan, int rowSpan) {
-            int colIdx = colToIndex(ozColStart);
-            int numRows = rowCounts.len();
-
-            for (int r = 0; r <= numRows - rowSpan; r++) {
-                if (isAreaAvailable(colIdx, r, colSpan, rowSpan)) {
-                    return new int[]{indexToRow(r)};
+        int lineAreaCollisionJump(boolean isRowFlow, int primaryStart, int primaryEnd,
+                                  int secondaryStart, int secondaryEnd) {
+            TrackIntervals[] tracks = isRowFlow ? rowIntervals : columnIntervals;
+            TrackCounts counts = isRowFlow ? rowCounts : colCounts;
+            int start = Math.max(0, counts.ozLineToNextTrack(secondaryStart));
+            int end = Math.min(tracks.length, counts.ozLineToNextTrack(secondaryEnd));
+            int extent = NO_COLLISION;
+            for (int index = start; index < end; index++) {
+                TrackIntervals intervals = tracks[index];
+                if (intervals == null) {
+                    continue;
                 }
+                int cell = intervals.collisionExtent(primaryStart, primaryEnd);
+                if (cell == NO_COLLISION) {
+                    continue;
+                }
+                extent = (extent == NO_COLLISION) ? cell : Math.max(extent, cell);
             }
-            return null;
+            return extent == NO_COLLISION ? NO_COLLISION : extent + 1;
         }
 
         /**
-         * Find an empty area for auto-placement.
-         * Returns [ozColStart, ozRowStart] or null if not found within current grid.
+         * The next position past every non-empty track in the passed span, or {@link #NO_COLLISION}
+         * when all of them are empty (upstream #1038 {@code occupied_track_jump}). Items spanning
+         * every track of one axis can only be placed in a stripe of entirely empty tracks on the
+         * other axis.
+         *
+         * @param axisIsHorizontal true to inspect the column tracks, false to inspect the row tracks
          */
-        int[] findEmptyArea(boolean isRowFlow, int startCol, int startRow, int colSpan, int rowSpan, boolean isDense) {
-            int numCols = colCounts.len();
-            int numRows = rowCounts.len();
-
-            if (isRowFlow) {
-                // Row flow: iterate rows (secondary), then columns (primary)
-                int rowStart = isDense ? 0 : startRow;
-                for (int r = rowStart; r <= numRows - rowSpan; r++) {
-                    int colStart = (r == startRow && !isDense) ? startCol : 0;
-                    for (int c = colStart; c <= numCols - colSpan; c++) {
-                        if (isAreaAvailable(c, r, colSpan, rowSpan)) {
-                            return new int[]{indexToCol(c), indexToRow(r)};
-                        }
-                    }
-                }
-            } else {
-                // Column flow: iterate columns (secondary), then rows (primary)
-                int colStart = isDense ? 0 : startCol;
-                for (int c = colStart; c <= numCols - colSpan; c++) {
-                    int rowStart = (c == startCol && !isDense) ? startRow : 0;
-                    for (int r = rowStart; r <= numRows - rowSpan; r++) {
-                        if (isAreaAvailable(c, r, colSpan, rowSpan)) {
-                            return new int[]{indexToCol(c), indexToRow(r)};
-                        }
-                    }
+        int occupiedTrackJump(boolean axisIsHorizontal, int secondaryStart, int secondaryEnd) {
+            TrackIntervals[] tracks = axisIsHorizontal ? columnIntervals : rowIntervals;
+            TrackCounts counts = axisIsHorizontal ? colCounts : rowCounts;
+            int start = Math.max(0, counts.ozLineToNextTrack(secondaryStart));
+            int end = Math.min(tracks.length, counts.ozLineToNextTrack(secondaryEnd));
+            for (int index = end - 1; index >= start; index--) {
+                TrackIntervals intervals = tracks[index];
+                if (intervals != null && !intervals.isEmpty()) {
+                    return counts.trackToOzLine(index) + 1;
                 }
             }
-            return null;
+            return NO_COLLISION;
         }
     }
 
-    private FloatList calculateColumnSizes(
-        TaffyStyle style,
-        FloatSize nodeInnerSize,
-        TaffySize<AvailableSpace> availableGridSpace,
-        TaffySize<AvailableSpace> originalAvailableSpace,
-        FloatSize gap,
-        int numColumns,
-        int numRows,
-        List<GridItem> items,
-        TrackCounts colCounts,
-        List<TrackSizingFunction> expandedCols) {
-        return calculateColumnSizesWithRowSizes(style, nodeInnerSize, availableGridSpace, originalAvailableSpace, gap,
-            numColumns, numRows, items, colCounts, expandedCols, null);
-    }
-
-    private FloatList calculateColumnSizesWithRowSizes(
-        TaffyStyle style,
-        FloatSize nodeInnerSize,
-        TaffySize<AvailableSpace> availableGridSpace,
-        TaffySize<AvailableSpace> originalAvailableSpace,
-        FloatSize gap,
-        int numColumns,
-        int numRows,
-        List<GridItem> items,
-        TrackCounts colCounts,
-        List<TrackSizingFunction> expandedCols,
-        FloatList knownRowSizes) {
-
-        FloatList sizes = new FloatArrayList();
-        FloatList growthLimits = new FloatArrayList();// Track max size for each column (growth limit)
-        List<TrackSizingFunction> templateCols = expandedCols;
-        List<TrackSizingFunction> templateRows = style.getGridTemplateRows();
-        List<TrackSizingFunction> autoRows = style.getGridAutoRows();
-
-        // Use available grid space when node inner size is not definite
-        // This allows the grid to be constrained by parent's available space
-        AvailableSpace gridWidthSpace = availableGridSpace.width;
-        float availableGridWidth = gridWidthSpace.intoOption();
-
-        float availableWidth = !Float.isNaN(nodeInnerSize.width)
-                               ? nodeInnerSize.width - gap.width * (numColumns - 1)
-                               : (!Float.isNaN(availableGridWidth)
-                                  ? availableGridWidth - gap.width * (numColumns - 1)
-                                  : 0);
-
-        float totalFr = 0f;  // Sum of all fr values
-        float usedSpace = 0;
-        IntList frTrackIndices = new IntArrayList();  // Track which indices have fr
-        FloatList frValues = new FloatArrayList();  // Store fr values
-
-        // Get auto columns for implicit tracks
-        List<TrackSizingFunction> autoColumns = style.getGridAutoColumns();
-        int autoColCount = (autoColumns != null && !autoColumns.isEmpty()) ? autoColumns.size() : 0;
-        int explicitColCount = (templateCols != null) ? templateCols.size() : 0;
-
-        // Initialize growth limits list
-        for (int i = 0; i < numColumns; i++) {
-            growthLimits.add(Float.MAX_VALUE);
-        }
-
-        // First pass: resolve fixed sizes and count fr units
-        // Use colCounts to determine which tracks are explicit vs implicit
-        int negativeImplicitCount = colCounts.negativeImplicit;
-        int explicitStart = negativeImplicitCount;
-        int explicitEnd = explicitStart + explicitColCount;
-
-        for (int i = 0; i < numColumns; i++) {
-            // Determine the track sizing function for this column
-            TrackSizingFunction track;
-            if (i >= explicitStart && i < explicitEnd && templateCols != null) {
-                // Explicit track from grid-template-columns
-                int templateIndex = i - explicitStart;
-                track = templateCols.get(templateIndex);
-            } else if (autoColCount > 0) {
-                // Implicit track from grid-auto-columns (cycles through)
-                // For negative implicit tracks (i < explicitStart): cycle in reverse order
-                // For positive implicit tracks (i >= explicitEnd): cycle in forward order
-                int implicitIndex;
-                if (i < explicitStart) {
-                    // Negative implicit: count backwards from explicit start
-                    // The first negative implicit track (closest to explicit) should be auto[autoColCount-1]
-                    // Going further back cycles in reverse
-                    int distanceFromExplicit = explicitStart - i;
-                    implicitIndex = (autoColCount - (distanceFromExplicit % autoColCount)) % autoColCount;
-                } else {
-                    // Positive implicit: cycle forward from index 0
-                    int distanceFromExplicit = i - explicitEnd;
-                    implicitIndex = distanceFromExplicit % autoColCount;
-                }
-                track = autoColumns.get(implicitIndex);
-            } else {
-                // No auto columns defined, default to auto
-                track = null;
-            }
-
-            if (track != null && track.isFr()) {
-                totalFr += track.getFrValue();  // Accumulate fr values
-                frTrackIndices.add(i);
-                frValues.add(track.getFrValue());
-                sizes.add(0f); // Will be resolved later
-            } else if (track == null || track.isAuto() || track.isMinContent() || track.isMaxContent()) {
-                // Auto or content-based track - will be resolved later
-                sizes.add(NaN);
-            } else if (track.isMinmax()) {
-                // For minmax, check if max is flexible
-                TrackSizingFunction minF = track.getMinFunc();
-                TrackSizingFunction maxF = track.getMaxFunc();
-                if (maxF != null && maxF.isFr()) {
-                    totalFr += maxF.getFrValue();
-                    frTrackIndices.add(i);
-                    frValues.add(maxF.getFrValue());
-                    sizes.add(0f);
-                } else if (minF != null && minF.isFixed() && maxF != null && maxF.isFixed()) {
-                    // minmax(fixed, fixed) - start at min, can grow to max
-                    float minSize = minF.getFixedValue().resolveOrZero(nodeInnerSize.width);
-                    float maxSize = maxF.getFixedValue().resolveOrZero(nodeInnerSize.width);
-                    sizes.add(minSize);
-                    usedSpace += minSize;
-                    // Set growth limit to max size
-                    growthLimits.set(i, maxSize);
-                } else if (maxF != null && maxF.isFixed()) {
-                    // minmax(auto/content, fixed) - try to resolve max
-                    float maybeSize = maxF.getFixedValue().maybeResolve(nodeInnerSize.width);
-                    if (!Float.isNaN(maybeSize)) {
-                        // Check if min is intrinsic (auto, min-content, max-content)
-                        // For intrinsic min, we need to calculate the contribution first
-                        if (minF != null && (minF.isMinContent() || minF.isMaxContent())) {
-                            // Need to calculate content-based size later
-                            // For now, treat as auto and calculate content contribution
-                            sizes.add(NaN);
-                            // Set growth limit to max value to cap growth
-                            growthLimits.set(i, maybeSize);
-                        } else {
-                            // minF is auto or null - use max as base size
-                            sizes.add(maybeSize);
-                            usedSpace += maybeSize;
-                            // Set growth limit to same as base to prevent further growth
-                            growthLimits.set(i, maybeSize);
-                        }
-                    } else {
-                        // max is not resolvable (e.g., percent with no parent size)
-                        // Treat as auto
-                        sizes.add(NaN);
-                    }
-                } else {
-                    // Auto-like minmax - treat as auto
-                    sizes.add(NaN);
-                }
-            } else if (track.isFitContent()) {
-                // fit-content tracks are like auto but with a max limit
-                sizes.add(NaN);
-            } else {
-                // Fixed track (length or percentage)
-                // If percentage and container width is indefinite, treat as auto per CSS Grid spec
-                if (track.isFixed() && track.getFixedValue() != null &&
-                    track.getFixedValue().isPercent() && Float.isNaN(nodeInnerSize.width)) {
-                    // Percentage track with indefinite container - treat as auto
-                    sizes.add(NaN);
-                } else {
-                    float size = resolveTrackSize(track, nodeInnerSize.width);
-                    sizes.add(size);
-                    usedSpace += size;
-                }
-            }
-        }
-
-        // Handle fr tracks (including 0fr which behave like auto for base size)
-        if (!frTrackIndices.isEmpty()) {
-            // Step 1: Calculate base sizes for fr tracks based on item content (fr = minmax(auto, Nfr))
-            // For items in fr tracks, their minimum/min-content contribution sets the track base size
-            FloatList frBaseSizes = new FloatArrayList();
-            for (int idx = 0; idx < frTrackIndices.size(); idx++) {
-                frBaseSizes.add(0f);
-            }
-
-            // Calculate base sizes from span=1 items in fr tracks
-            for (int itemIdx = 0; itemIdx < items.size(); itemIdx++) {
-                GridItem item = items.get(itemIdx);
-                int col = getItemColumnWithCounts(item, itemIdx, numColumns, colCounts);
-                int span = item.columnSpan;
-
-                if (span == 1 && frTrackIndices.contains(col)) {
-                    int frIdx = frTrackIndices.indexOf(col);
-                    // Horizontal percentage margins resolve to 0 in track sizing to avoid cyclic dependency
-                    FloatSize marginAxisSums = item.getMarginAxisSumsWithBaselineShims(nodeInnerSize.width);
-                    float minContribution;
-                    if (!Float.isNaN(item.size.width)) {
-                        minContribution = item.size.width + marginAxisSums.width;
-                    } else {
-                        // Estimate row height for aspect-ratio resolution
-                        float estimatedRowHeight = estimateItemRowHeightWithKnownSizes(item, templateRows, autoRows, numRows, nodeInnerSize.height, gap, knownRowSizes);
-
-                        // Use cached contribution - key optimization!
-                        // Note: getMinContentContributionWidthCached already includes margin, so don't add again
-                        FloatSize availSpace = new FloatSize(NaN, estimatedRowHeight);
-                        item.availableSpaceCache = availSpace;
-                        minContribution = item.getMinContentContributionWidthCached(layoutComputer, availSpace, nodeInnerSize);
-                    }
-                    frBaseSizes.set(frIdx, Math.max(frBaseSizes.getFloat(frIdx), minContribution));
-                }
-            }
-
-            // Set initial fr track sizes to their base sizes
-            for (int idx = 0; idx < frTrackIndices.size(); idx++) {
-                int i = frTrackIndices.getInt(idx);
-                sizes.set(i, frBaseSizes.getFloat(idx));
-            }
-
-            // 11.6 Maximise Tracks: Before expanding flexible tracks, grow non-flex tracks to their growth limits
-            // This ensures tracks like minmax(20px, 40px) are maximized before fr tracks get remaining space
-            if (!Float.isNaN(nodeInnerSize.width)) {
-                float currentUsed = 0f;
-                for (int i = 0; i < sizes.size(); i++) {
-                    float s = sizes.getFloat(i);
-                    if (!Float.isNaN(s)) currentUsed += s;
-                }
-                float freeSpace = availableWidth - currentUsed;
-                if (freeSpace > 0) {
-                    // Find non-flex tracks that can grow (have finite growth limits > base size)
-                    IntList growableTracks = new IntArrayList();
-                    for (int i = 0; i < sizes.size(); i++) {
-                        if (!frTrackIndices.contains(i)) {
-                            float limit = growthLimits.getFloat(i);
-                            float size = sizes.getFloat(i);
-                            if (!Float.isNaN(limit) && limit != Float.MAX_VALUE && !Float.isNaN(size) && limit > size) {
-                                growableTracks.add(i);
-                            }
-                        }
-                    }
-                    // Distribute free space to growable tracks up to their limits
-                    while (freeSpace > 0.001f && !growableTracks.isEmpty()) {
-                        float sharePerTrack = freeSpace / growableTracks.size();
-                        float distributed = 0f;
-                        IntList stillGrowable = new IntArrayList();
-                        for (int i = 0; i < growableTracks.size(); i++) {
-                            int idx = growableTracks.getInt(i);
-                            float size = sizes.getFloat(idx);
-                            float limit = growthLimits.getFloat(idx);
-                            float room = limit - size;
-                            float increase = Math.min(sharePerTrack, room);
-                            sizes.set(idx, size + increase);
-                            distributed += increase;
-                            if (size + increase < limit - 0.001f) {
-                                stillGrowable.add(idx);
-                            }
-                        }
-                        freeSpace -= distributed;
-                        growableTracks = stillGrowable;
-                        if (distributed < 0.001f) break;
-                    }
-                    // Update usedSpace after maximise step
-                    usedSpace = 0f;
-                    for (int i = 0; i < sizes.size(); i++) {
-                        if (!frTrackIndices.contains(i)) {
-                            float s = sizes.getFloat(i);
-                            if (!Float.isNaN(s)) usedSpace += s;
-                        }
-                    }
-                }
-            }
-
-            // Only distribute flex space if there are actual fr values > 0
-            if (totalFr > 0 && !Float.isNaN(nodeInnerSize.width)) {
-                // Definite container - use find_size_of_fr algorithm
-                // Available space for fr tracks = total available - fixed track sizes
-                float spaceForFrTracks = availableWidth - usedSpace;
-
-                if (spaceForFrTracks > 0) {
-                    // Find the size of an fr unit using the algorithm from CSS Grid spec
-                    float flexFraction = findSizeOfFrForDefinite(frBaseSizes, frValues, spaceForFrTracks);
-
-                    // Apply: base_size = max(base_size, flex_factor * flex_fraction)
-                    for (int idx = 0; idx < frTrackIndices.size(); idx++) {
-                        int i = frTrackIndices.getInt(idx);
-                        float baseSize = frBaseSizes.getFloat(idx);
-                        float frValue = frValues.getFloat(idx);
-                        float flexSize = frValue * flexFraction;
-                        sizes.set(i, Math.max(baseSize, flexSize));
-                    }
-                }
-            } else if (totalFr > 0) {
-                // Indefinite container (MaxContent) - two-phase process
-
-                // Phase 1: Distribute spanning items' contributions to fr tracks (Step 4 of resolve_intrinsic_track_sizes)
-                // Items that span flex tracks have their contribution distributed proportionally by flex factor
-                for (int itemIdx = 0; itemIdx < items.size(); itemIdx++) {
-                    GridItem item = items.get(itemIdx);
-                    int col = getItemColumnWithCounts(item, itemIdx, numColumns, colCounts);
-                    int span = item.columnSpan;
-
-                    // Check if this item crosses any fr tracks
-                    IntList frTracksInSpan = new IntArrayList();
-                    float spanFrSum = 0f;
-                    for (int c = col; c < col + span && c < numColumns; c++) {
-                        if (frTrackIndices.contains(c)) {
-                            frTracksInSpan.add(c);
-                            int idx = frTrackIndices.indexOf(c);
-                            spanFrSum += frValues.getFloat(idx);
-                        }
-                    }
-
-                    if (!frTracksInSpan.isEmpty()) {
-                        // Horizontal percentage margins resolve to 0 in track sizing to avoid cyclic dependency
-                        FloatSize marginAxisSums = item.getMarginAxisSumsWithBaselineShims(nodeInnerSize.width);
-                        // Get item's contribution (max-content for indefinite sizing)
-                        float itemContribution;
-                        if (!Float.isNaN(item.size.width)) {
-                            itemContribution = item.size.width + marginAxisSums.width;
-                        } else {
-                            // Estimate the height available for this item based on row tracks
-                            float estimatedRowHeight = estimateItemRowHeightWithKnownSizes(item, templateRows, autoRows, numRows, nodeInnerSize.height, gap, knownRowSizes);
-
-                            // Use cached contribution - key optimization!
-                            // Note: getMaxContentContributionWidthCached already includes margin
-                            FloatSize availSpace = new FloatSize(NaN, estimatedRowHeight);
-                            item.availableSpaceCache = availSpace;
-                            itemContribution = item.getMaxContentContributionWidthCached(layoutComputer, availSpace, nodeInnerSize);
-                        }
-
-                        // Subtract existing track sizes (non-fr tracks in span)
-                        // If track size is null (not yet computed), estimate using min-content of span=1 items
-                        for (int c = col; c < col + span && c < numColumns; c++) {
-                            if (!frTrackIndices.contains(c)) {
-                                float trackSize = sizes.getFloat(c);
-                                if (!Float.isNaN(trackSize)) {
-                                    itemContribution -= trackSize;
-                                } else {
-                                    // Track not yet sized - estimate min-content from span=1 items in this track
-                                    float trackMinContent = estimateTrackMinContent(c, items, numColumns, nodeInnerSize, colCounts);
-                                    itemContribution -= trackMinContent;
-                                }
-                            }
-                        }
-                        // Subtract gaps
-                        if (span > 1) {
-                            itemContribution -= gap.width * (span - 1);
-                        }
-
-                        if (itemContribution > 0 && spanFrSum > 0) {
-                            // Distribute contribution to fr tracks proportionally by flex factor
-                            for (int i = 0; i < frTracksInSpan.size(); i++) {
-                                int c = frTracksInSpan.getInt(i);
-                                int idx = frTrackIndices.indexOf(c);
-                                float frValue = frValues.getFloat(idx);
-                                float share = itemContribution * (frValue / spanFrSum);
-                                frBaseSizes.set(idx, Math.max(frBaseSizes.getFloat(idx), share));
-                            }
-                        }
-                    }
-                }
-
-                // Update fr track sizes to their new base sizes
-                for (int idx = 0; idx < frTrackIndices.size(); idx++) {
-                    int i = frTrackIndices.getInt(idx);
-                    sizes.set(i, frBaseSizes.getFloat(idx));
-                }
-
-                // Phase 2: Calculate flex_fraction based on track base sizes
-                // For each fr track: if flex_factor > 1, use base_size/flex_factor; else use base_size
-                float flexFraction = 0f;
-                for (int idx = 0; idx < frTrackIndices.size(); idx++) {
-                    float baseSize = frBaseSizes.getFloat(idx);
-                    float frValue = frValues.getFloat(idx);
-                    float trackFr;
-                    if (frValue > 1.0f) {
-                        trackFr = baseSize / frValue;
-                    } else {
-                        trackFr = baseSize;
-                    }
-                    flexFraction = Math.max(flexFraction, trackFr);
-                }
-
-                // Phase 3: Apply flex_fraction - each track gets max(base_size, flex_factor * flex_fraction)
-                for (int idx = 0; idx < frTrackIndices.size(); idx++) {
-                    int i = frTrackIndices.getInt(idx);
-                    float baseSize = frBaseSizes.getFloat(idx);
-                    float frValue = frValues.getFloat(idx);
-                    sizes.set(i, Math.max(baseSize, frValue * flexFraction));
-                }
-            }
-        }
-
-        // Step 1: Handle auto/content-sized tracks (min-content, max-content, auto)
-        // First, calculate content-based sizes for span=1 items
-        for (int i = 0; i < sizes.size(); i++) {
-            if (Float.isNaN(sizes.getFloat(i))) {
-                TrackSizingFunction track = (templateCols != null && i < templateCols.size())
-                                            ? templateCols.get(i) : null;
-
-                // Calculate max-content size for this track from span=1 items
-                float maxContentSize = 0f;     // For base_size - respects minSize
-                float pureMaxContentSize = 0f; // For growth_limit - pure content max-content, not minSize
-                float minContentSize = 0f;
-
-                for (int itemIdx = 0; itemIdx < items.size(); itemIdx++) {
-                    GridItem item = items.get(itemIdx);
-                    int col = getItemColumnWithCounts(item, itemIdx, numColumns, colCounts);
-                    int span = item.columnSpan;
-
-                    // Only consider items that occupy this track with span of 1
-                    if (col == i && span == 1) {
-                        // Horizontal percentage margins resolve to 0 in track sizing to avoid cyclic dependency
-                        FloatSize marginAxisSums = item.getMarginAxisSumsWithBaselineShims(nodeInnerSize.width);
-                        // Calculate minimum size from padding+border (size cannot be less than this)
-                        float itemPaddingBorderWidth = (item.padding != null ? item.padding.left + item.padding.right : 0f)
-                                                       + (item.border != null ? item.border.left + item.border.right : 0f);
-
-                        if (!Float.isNaN(item.size.width)) {
-                            // Size must be at least padding+border
-                            float effectiveWidth = Math.max(item.size.width, itemPaddingBorderWidth);
-                            float itemWidth = effectiveWidth + marginAxisSums.width;
-                            maxContentSize = Math.max(maxContentSize, itemWidth);
-                            pureMaxContentSize = Math.max(pureMaxContentSize, itemWidth);  // Explicit size is pure max-content
-                            minContentSize = Math.max(minContentSize, itemWidth);
-                        } else {
-                            // Check if item has overflow: hidden/scroll/auto - affects min-content contribution
-                            boolean hasOverflow = item.overflow != null &&
-                                                  (item.overflow.x == Overflow.HIDDEN || item.overflow.x == Overflow.SCROLL ||
-                                                   item.overflow.x == Overflow.CLIP);
-
-                            // Get item's min-width constraint (for auto track sizing)
-                            float itemMinWidthConstraint = (item.minSize != null && !Float.isNaN(item.minSize.width))
-                                                           ? item.minSize.width + marginAxisSums.width
-                                                           : 0f;
-
-                            // Estimate the height available for this item based on row tracks
-                            // This is crucial for flex children with column direction
-                            float estimatedRowHeight = estimateItemRowHeightWithKnownSizes(item, templateRows, autoRows, numRows, nodeInnerSize.height, gap, knownRowSizes);
-
-                            // Use cached contribution - key optimization!
-                            FloatSize availSpace = new FloatSize(NaN, estimatedRowHeight);
-                            item.availableSpaceCache = availSpace;
-
-                            // Measure max-content using cache
-                            // Note: cached methods already include margin
-                            float itemMaxWidth = item.getMaxContentContributionWidthCached(layoutComputer, availSpace, nodeInnerSize);
-                            // NOTE: max-content contribution does NOT include min-size for growth_limit purposes!
-                            // min-size affects minimum_contribution (base_size), not max_content_contribution (growth_limit)
-                            // We track pure max-content separately for growth_limit
-                            pureMaxContentSize = Math.max(pureMaxContentSize, itemMaxWidth);  // Without min-size
-
-                            // For base_size: max-content respects min-size
-                            itemMaxWidth = Math.max(itemMaxWidth, itemMinWidthConstraint);
-                            maxContentSize = Math.max(maxContentSize, itemMaxWidth);
-
-                            // For min-content: if overflow is not visible, min-content contribution is 0 (or min-size)
-                            float itemMinWidth;
-                            if (hasOverflow) {
-                                // Use minSize if set, otherwise 0
-                                itemMinWidth = itemMinWidthConstraint;
-                            } else {
-                                // Measure min-content using cache
-                                float measuredMinWidth = item.getMinContentContributionWidthCached(layoutComputer, availSpace, nodeInnerSize);
-                                // min-content contribution should respect min-size constraint
-                                itemMinWidth = Math.max(measuredMinWidth, itemMinWidthConstraint);
-                            }
-
-                            // Compressible replaced element capping (Rust: is_compressible_replaced)
-                            // If preferred/max sizes are definite (including % resolved against 0), cap the content-based minimum.
-                            itemMinWidth = capCompressibleReplacedMinimumContributionWidth(item, itemMinWidth, marginAxisSums.width);
-
-                            minContentSize = Math.max(minContentSize, itemMinWidth);
-                        }
-                    }
-                }
-
-                // Apply the appropriate size based on track type
-                float size;
-                if (track != null && track.isMaxContent()) {
-                    size = maxContentSize;
-                } else if (track != null && track.isMinContent()) {
-                    size = minContentSize;
-                } else if (track != null && track.isFitContent()) {
-                    // fit-content(limit) = min(max-content, max(min-content, limit))
-                    // If the limit is a percentage that can't be resolved (indefinite container),
-                    // fit-content behaves as max-content (unlimited growth)
-                    float limit = NaN;
-                    LengthPercentage fitContentArg = track.getFitContentArgument();
-                    if (fitContentArg != null) {
-                        if (fitContentArg.isPercent()) {
-                            // For percent values, use maybeResolve - returns null if container is indefinite
-                            // Check for null or NaN width (indefinite container)
-                            float resolveContext = (Float.isNaN(nodeInnerSize.width)) ? NaN : nodeInnerSize.width;
-                            limit = fitContentArg.maybeResolve(resolveContext);
-                        } else {
-                            // For absolute lengths, always resolves
-                            limit = fitContentArg.resolveOrZero(nodeInnerSize.width);
-                        }
-                    }
-                    // The growth limit is clamped by fit-content argument
-                    // If limit is null (unresolvable percent), use max-content
-                    if (!Float.isNaN(limit)) {
-                        size = Math.min(maxContentSize, Math.max(minContentSize, limit));
-                    } else {
-                        size = maxContentSize;
-                    }
-                } else if (track != null && track.isMinmax()) {
-                    // For minmax, the growth limit is determined by the max function
-                    // But the base size is determined by the min function
-                    TrackSizingFunction minFunc = track.getMinFunc();
-                    TrackSizingFunction maxFunc = track.getMaxFunc();
-
-                    // First, determine the min contribution (base size)
-                    float minContribution = 0f;
-                    if (minFunc != null && minFunc.isMinContent()) {
-                        minContribution = minContentSize;
-                    } else if (minFunc != null && minFunc.isMaxContent()) {
-                        minContribution = maxContentSize;
-                    } else if (minFunc != null && minFunc.isAuto()) {
-                        minContribution = minContentSize;  // auto uses min-content as base
-                    } else if (minFunc != null && minFunc.isFixed()) {
-                        float fixedSize = minFunc.getFixedValue().maybeResolve(nodeInnerSize.width);
-                        minContribution = !Float.isNaN(fixedSize) ? fixedSize : minContentSize;
-                    }
-
-                    // Then, determine the max limit (growth limit)
-                    float maxLimit = NaN;  // null means "not resolvable, use min"
-                    if (maxFunc != null && maxFunc.isMinContent()) {
-                        maxLimit = minContentSize;
-                    } else if (maxFunc != null && maxFunc.isMaxContent()) {
-                        maxLimit = maxContentSize;
-                    } else if (maxFunc != null && maxFunc.isAuto()) {
-                        maxLimit = maxContentSize;
-                    } else if (maxFunc != null && maxFunc.isFitContent()) {
-                        // fit-content inside minmax: if percent is unresolvable, behave as max-content
-                        float limit = NaN;
-                        LengthPercentage fitContentArg = maxFunc.getFitContentArgument();
-                        if (fitContentArg != null) {
-                            if (fitContentArg.isPercent()) {
-                                float resolveContext = (Float.isNaN(nodeInnerSize.width)) ? NaN : nodeInnerSize.width;
-                                limit = fitContentArg.maybeResolve(resolveContext);
-                            } else {
-                                limit = fitContentArg.resolveOrZero(nodeInnerSize.width);
-                            }
-                        }
-                        if (!Float.isNaN(limit)) {
-                            maxLimit = Math.min(maxContentSize, Math.max(minContentSize, limit));
-                        } else {
-                            // Unresolvable percent - behave as max-content
-                            maxLimit = maxContentSize;
-                        }
-                    } else if (maxFunc != null && maxFunc.isFixed()) {
-                        // Use maybeResolve - returns null if percent is unresolvable
-                        maxLimit = maxFunc.getFixedValue().maybeResolve(nodeInnerSize.width);  // Keep as null if unresolvable
-                    }
-
-                    // Per CSS Grid spec:
-                    // - If max is resolvable: size = max(minContribution, maxLimit)
-                    // - If max is NOT resolvable (e.g., percent in indefinite container):
-                    //   growth_limit = infinity, so track behaves like auto with no upper limit.
-                    //   Use max-content size for max-content sizing mode.
-                    if (!Float.isNaN(maxLimit)) {
-                        size = Math.max(minContribution, maxLimit);
-                    } else {
-                        // Max is not resolvable - growth_limit = infinity
-                        // Per Rust: track behaves as auto with infinite growth limit
-                        // For max-content sizing: use max-content size (maxContentSize)
-                        // For min-content sizing: use min contribution
-                        // Since we're in max-content sizing mode (indefinite container), use max-content
-                        size = maxContentSize;
-                        growthLimits.set(i, Float.MAX_VALUE);  // Explicitly set growth limit to infinity
-                    }
-                } else {
-                    // Auto track: base size is min-content
-                    // Growth limit depends on whether container has a definite size:
-                    // 
-                    // Per Rust resolve_intrinsic_track_sizes: for auto tracks, after processing span=1 items,
-                    // growth_limit is updated from INFINITY to max_content_contribution.
-                    // 
-                    // However, when container has a DEFINITE size (nodeInnerSize.width != null):
-                    // - The maximise_tracks step distributes space up to growth_limit
-                    // - Then stretch_auto_tracks distributes remaining space equally to auto tracks
-                    // - For stretch to work, growth_limit needs to be effectively unlimited
-                    // 
-                    // When container is auto-sized (nodeInnerSize.width == null):
-                    // - stretch_auto_tracks uses axis_available_space_for_expansion = MaxContent (not Definite)
-                    // - This means free_space = 0 in stretch_auto_tracks, so no stretching occurs
-                    // - For maximise_tracks: growth_limit = max_content_contribution
-                    // - So maximise_tracks can only grow tracks up to their max-content size
-                    //
-                    // When container has definite size (nodeInnerSize.width != null):
-                    // - maximise_tracks STILL uses growth_limit (max-content) as the limit
-                    // - Then stretch_auto_tracks (only when justify-content: stretch) distributes
-                    //   remaining space equally among auto tracks, ignoring growth_limit
-                    // 
-                    // Per Rust: growth_limit is set to max_content_contribution after resolve_intrinsic_track_sizes
-                    // The key is that maximise_tracks respects growth_limit, but stretch_auto_tracks does not.
-                    if (!Float.isNaN(nodeInnerSize.width)) {
-                        // Container has definite size: base = min-content
-                        // growth_limit = max-content (for maximise_tracks limit)
-                        // stretch_auto_tracks will distribute additional space if justify-content: stretch
-                        size = minContentSize;
-                        // Use max-content as growth limit for maximise_tracks phase
-                        // pureMaxContentSize is the max-content without min-size
-                        if (pureMaxContentSize > 0) {
-                            growthLimits.set(i, pureMaxContentSize);
-                        }
-                        //else {
-                            // No span=1 content, keep MAX_VALUE for span>1 distribution
-                            // (already initialized to MAX_VALUE)
-                        //}
-                    } else if (!Float.isNaN(availableGridWidth)) {
-                        // Container is auto-sized but has definite available space:
-                        // Base = min-content, growth_limit = max-content (no stretch beyond max-content)
-                        // This matches Rust's behavior where growth_limit is updated to max_content_contribution
-                        // after resolve_intrinsic_track_sizes for span=1 items
-                        size = minContentSize;
-                        growthLimits.set(i, pureMaxContentSize > 0 ? pureMaxContentSize : minContentSize);
-                    } else {
-                        // Indefinite available space
-                        // Per CSS Grid spec and Rust taffy: when grid is being sized under min-content
-                        // or max-content constraint, AUTO tracks should use min-content contribution
-                        // for their base size (not max-content).
-                        // See Rust track_sizing.rs lines 588-607: AUTO_TAG case checks for MinContent/MaxContent
-                        boolean isIntrinsicSizing = gridWidthSpace.isMinContent() || gridWidthSpace.isMaxContent();
-                        if (isIntrinsicSizing) {
-                            // MinContent or MaxContent sizing: use min-content for base size
-                            size = minContentSize;
-                            // Only set growth_limit if there are span=1 items with content
-                            // Otherwise keep MAX_VALUE so span>1 items can distribute space to this track
-                            if (pureMaxContentSize > 0) {
-                                growthLimits.set(i, pureMaxContentSize);
-                            }
-                            // If pureMaxContentSize == 0 (no span=1 content), keep MAX_VALUE
-                        } else {
-                            // Truly indefinite: use max-content for base size
-                            size = maxContentSize;
-                            // Keep growth_limit at MAX_VALUE (already initialized) so span>1 items can
-                            // distribute space to this track. The actual limit comes from span>1 distribution.
-                        }
-                    }
-                }
-
-                sizes.set(i, size);
-                usedSpace += size;
-            }
-        }
-
-        // Step 2: Handle spanning items (span > 1)
-        // Multi-step distribution per CSS Grid spec (matching Rust taffy/Chrome/Firefox behavior)
-        // Step 2.1: For intrinsic minimums - distribute min-content to all intrinsic tracks
-        // Step 2.2: For content-based minimums - distribute min-content to min-content/max-content tracks
-        // Step 2.3: For max-content minimums (MaxContent sizing) - distribute max-content, prioritizing max-content tracks
-
-        boolean isMaxContentSizing = (availableGridSpace.width != null && availableGridSpace.width.isMaxContent());
-
-        for (int itemIdx = 0; itemIdx < items.size(); itemIdx++) {
-            GridItem item = items.get(itemIdx);
-            int col = getItemColumnWithCounts(item, itemIdx, numColumns, colCounts);
-            int span = item.columnSpan;
-
-            if (span > 1 && col >= 0 && col + span <= numColumns) {
-                // Check if item is a scroll container (overflow: hidden, scroll, clip)
-                boolean isScrollContainer = item.overflow != null &&
-                                            (item.overflow.x == Overflow.HIDDEN || item.overflow.x == Overflow.SCROLL ||
-                                             item.overflow.x == Overflow.CLIP);
-
-                // Estimate the height available for this item based on row tracks
-                float estimatedRowHeight = estimateItemRowHeightWithKnownSizes(item, templateRows, autoRows, numRows, nodeInnerSize.height, gap, knownRowSizes);
-
-                // Use cached contribution - key optimization!
-                FloatSize availSpace = new FloatSize(NaN, estimatedRowHeight);
-                item.availableSpaceCache = availSpace;
-
-                // Horizontal percentage margins resolve to 0 in track sizing to avoid cyclic dependency
-                FloatSize marginAxisSums = item.getMarginAxisSumsWithBaselineShims(nodeInnerSize.width);
-
-                // Calculate item's contributions using cache
-                // Note: cached methods already include margin
-                float itemMaxContent;
-                float itemMinContent;
-                if (!Float.isNaN(item.size.width)) {
-                    itemMaxContent = item.size.width + marginAxisSums.width;
-                    itemMinContent = itemMaxContent;
-                } else {
-                    itemMaxContent = item.getMaxContentContributionWidthCached(layoutComputer, availSpace, nodeInnerSize);
-                    itemMinContent = item.getMinContentContributionWidthCached(layoutComputer, availSpace, nodeInnerSize);
-                }
-
-                // For scroll containers, minimum contribution is 0 (unless min-size is set)
-                float minimumContribution = isScrollContainer ? 0f : itemMinContent;
-
-                // Compressible replaced element capping (Rust: is_compressible_replaced)
-                minimumContribution = capCompressibleReplacedMinimumContributionWidth(item, minimumContribution, marginAxisSums.width);
-
-                // Identify track types
-                IntList intrinsicTracks = new IntArrayList();  // All intrinsic min tracks (auto, min-content, max-content)
-                IntList minOrMaxContentTracks = new IntArrayList();  // min-content or max-content tracks
-                IntList maxContentTracks = new IntArrayList();  // max-content tracks only
-                IntList autoTracks = new IntArrayList();  // auto tracks (including implicit auto and fr)
-                IntList flexTracks = new IntArrayList();  // fr tracks
-                Int2FloatMap fitContentLimits = new Int2FloatOpenHashMap();  // fit-content track limits
-                fitContentLimits.defaultReturnValue(NaN);
-                boolean crossesFlexTrack = false;  // Whether this item crosses any fr track
-
-                for (int c = col; c < col + span; c++) {
-                    TrackSizingFunction track = (templateCols != null && c < templateCols.size())
-                                                ? templateCols.get(c) : null;
-
-                    // Get the effective min and max track sizing functions
-                    // For minmax(A, B), minFunc = A, maxFunc = B
-                    // For other types, they act as both min and max
-                    TrackSizingFunction minFunc = (track != null && track.isMinmax()) ? track.getMinFunc() : track;
-                    TrackSizingFunction maxFunc = (track != null && track.isMinmax()) ? track.getMaxFunc() : track;
-
-                    // Track classification is based on the *min track sizing function* (and a few quirks that depend on max)
-                    // See Rust: `GridTrack::{min_track_sizing_function,max_track_sizing_function}` usage.
-                    boolean minIsAuto = track == null ||
-                                        (minFunc != null && minFunc.isAuto()) ||
-                                        (track != null && (track.isFr() || track.isFitContent()));
-                    boolean minIsMinContent = (minFunc != null && minFunc.isMinContent());
-                    boolean minIsMaxContent = (minFunc != null && minFunc.isMaxContent());
-                    boolean minIsIntrinsic = track == null || minIsAuto || minIsMinContent || minIsMaxContent;
-                    boolean maxIsMinContent = (maxFunc != null && maxFunc.isMinContent());
-
-                    // Intrinsic min tracks: tracks where min_track_sizing_function is intrinsic
-                    if (minIsIntrinsic) {
-                        intrinsicTracks.add(c);
-                    }
-                    // min-content or max-content min tracks (not just the whole track, but min function)
-                    if (minIsMinContent || minIsMaxContent) {
-                        minOrMaxContentTracks.add(c);
-                    }
-                    // max-content min tracks only
-                    if (minIsMaxContent) {
-                        maxContentTracks.add(c);
-                    }
-
-                    // auto min tracks (including implicit auto and fr min functions)
-                    // Rust quirk (Chrome compat): exclude minmax(auto, min-content) from the "auto" set in max-content sizing.
-                    if (minIsAuto && !maxIsMinContent) {
-                        autoTracks.add(c);
-                    }
-
-                    // fit-content tracks - need to track their limits (fit-content can appear as the max in minmax())
-                    if (maxFunc != null && maxFunc.isFitContent()) {
-                        LengthPercentage limitArg = maxFunc.getFitContentArgument();
-                        float limit;
-                        if (limitArg == null) {
-                            limit = Float.MAX_VALUE;
-                        } else if (limitArg.isPercent()) {
-                            // For percent values, only resolve if we have a definite container size
-                            // If container size is indefinite (null or NaN), percent fit-content acts as unlimited (INFINITY in Rust)
-                            float resolveContext = (Float.isNaN(nodeInnerSize.width)) ? NaN : nodeInnerSize.width;
-                            float resolved = limitArg.maybeResolve(resolveContext);
-                            limit = (!Float.isNaN(resolved)) ? resolved : Float.MAX_VALUE;
-                        } else {
-                            // For absolute lengths, resolve directly
-                            limit = limitArg.resolveOrZero(nodeInnerSize.width);
-                        }
-                        fitContentLimits.put(c, limit);
-                    }
-
-                    // Flexible tracks - for flex-only distribution (a track is flexible if its MAX sizing function is flexible)
-                    if (maxFunc != null && maxFunc.isFlexible()) {
-                        flexTracks.add(c);
-                        crossesFlexTrack = true;
-                    }
-                }
-
-                // Helper function to calculate current spanned size
-                FloatSupplier getCurrentSpannedSize = () -> {
-                    float total = 0f;
-                    int gapsInSpan = span - 1;
-                    for (int c = col; c < col + span; c++) {
-                        total += sizes.getFloat(c);
-                    }
-                    return total + gapsInSpan * gap.width;
-                };
-
-                // CSS Grid spec: If the item spans a track with a flexible sizing function,
-                // its contribution is distributed only to the flexible tracks.
-                // This is because flexible tracks will grow to fill available space in expand_flexible_tracks.
-
-                if (crossesFlexTrack) {
-                    // Item crosses a flex track - distribute only to flex tracks
-                    // Step 2.1, 2.2, 2.3 all distribute to flex tracks only
-                    if (!flexTracks.isEmpty()) {
-                        float currentSpannedSize = getCurrentSpannedSize.get();
-                        float extraNeeded = itemMaxContent - currentSpannedSize;
-                        if (extraNeeded > 0) {
-                            float extraPerTrack = extraNeeded / flexTracks.size();
-                            for (int c : flexTracks) {
-                                sizes.set(c, sizes.getFloat(c) + extraPerTrack);
-                            }
-                        }
-                    }
-                } else {
-                    // Item does not cross flex track - normal distribution
-
-                    // Step 2.1: For intrinsic minimums
-                    // Distribute minimum contribution to all intrinsic tracks
-                    // For scroll containers, minimum contribution is 0
-                    // For non-scroll containers, it's the min-content contribution
-                    // Per CSS Grid spec: respect growth_limit when distributing space
-                    if (!intrinsicTracks.isEmpty()) {
-                        float currentSpannedSize = getCurrentSpannedSize.get();
-                        float extraNeeded = minimumContribution - currentSpannedSize;
-                        if (extraNeeded > 0) {
-                            // For scroll containers, use fit_content_limited_growth_limit
-                            if (isScrollContainer) {
-                                distributeSpaceToTracks(extraNeeded, intrinsicTracks, sizes, fitContentLimits);
-                            } else {
-                                // Distribute space respecting growth_limit
-                                distributeSpaceWithGrowthLimit(extraNeeded, intrinsicTracks, sizes, growthLimits);
-                            }
-                        }
-                    }
-
-                    // Step 2.2: For content-based minimums
-                    // Continue to increase base size of min-content or max-content tracks
-                    // Use min-content contribution (not minimum contribution)
-                    // Per CSS Grid spec: respect growth_limit when distributing space
-                    if (!minOrMaxContentTracks.isEmpty()) {
-                        float currentSpannedSize = getCurrentSpannedSize.get();
-                        float extraNeeded = itemMinContent - currentSpannedSize;
-                        if (extraNeeded > 0) {
-                            // For scroll containers, use fit_content_limited_growth_limit
-                            if (isScrollContainer) {
-                                distributeSpaceToTracks(extraNeeded, minOrMaxContentTracks, sizes, fitContentLimits);
-                            } else {
-                                // Distribute space respecting growth_limit
-                                distributeSpaceWithGrowthLimit(extraNeeded, minOrMaxContentTracks, sizes, growthLimits);
-                            }
-                        }
-                    }
-
-                    // Step 2.3a: For max-content minimums (only when MaxContent sizing)
-                    // If any max-content min tracks exist, distribute only to them
-                    // Otherwise, distribute to auto min tracks (using fit_content_limited_growth_limit)
-                    // Note: Per CSS Grid spec, if auto tracks hit their limits, the remaining space is NOT redistributed
-                    if (isMaxContentSizing) {
-                        float currentSpannedSize = getCurrentSpannedSize.get();
-                        float extraNeeded = itemMaxContent - currentSpannedSize;
-                        if (extraNeeded > 0) {
-                            // Check if any max-content min tracks exist
-                            if (!maxContentTracks.isEmpty()) {
-                                // Distribute to max-content tracks respecting growth_limit
-                                distributeSpaceWithGrowthLimit(extraNeeded, maxContentTracks, sizes, growthLimits);
-                            } else if (!autoTracks.isEmpty()) {
-                                // Distribute to auto tracks with fit_content_limited_growth_limit
-                                distributeSpaceToTracks(extraNeeded, autoTracks, sizes, fitContentLimits);
-                                // Note: remaining space is NOT redistributed to other tracks
-                            }
-                        }
-                    }
-
-                    // Step 2.3b: In all cases, continue to increase the base size of tracks with a 
-                    // min track sizing function of max-content by distributing extra space as needed 
-                    // to account for these items' max-content contributions.
-                    // This runs regardless of whether we're in max-content sizing mode.
-                    if (!maxContentTracks.isEmpty()) {
-                        float currentSpannedSize = getCurrentSpannedSize.get();
-                        float extraNeeded = itemMaxContent - currentSpannedSize;
-                        if (extraNeeded > 0) {
-                            // Distribute space respecting growth_limit
-                            distributeSpaceWithGrowthLimit(extraNeeded, maxContentTracks, sizes, growthLimits);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Step 4: After span>1 distribution, update growth_limits for auto tracks
-        // Per CSS Grid spec: "If at this point any track's growth limit is now less than its base size,
-        // increase its growth limit to match its base size."
-        // This ensures growth_limit >= base_size, which is crucial for maximise_tracks to work correctly.
-        // For auto tracks, also set growth_limit = base_size so that maximise_tracks doesn't over-allocate
-        // (stretch_auto_tracks will handle additional stretch if justify-content is stretch)
-        for (int i = 0; i < sizes.size(); i++) {
-            float currentSize = sizes.getFloat(i);
-            float currentLimit = growthLimits.getFloat(i);
-
-            if (!Float.isNaN(currentSize) && !Float.isNaN(currentLimit)) {
-                // If growth_limit < base_size, increase it
-                if (currentLimit < currentSize) {
-                    growthLimits.set(i, currentSize);
-                }
-                // For auto tracks with infinite growth_limit, cap it to current base_size
-                // This prevents maximise_tracks from over-allocating space that should go to stretch_auto_tracks
-                if (currentLimit == Float.MAX_VALUE) {
-                    // Check if this is an auto track
-                    TrackSizingFunction track = null;
-                    int expStart = colCounts.negativeImplicit;
-                    int expEnd = expStart + colCounts.explicit;
-                    if (i >= expStart && i < expEnd && templateCols != null) {
-                        int templateIndex = i - expStart;
-                        if (templateIndex < templateCols.size()) {
-                            track = templateCols.get(templateIndex);
-                        }
-                    }
-                    // Auto track (explicit auto or implicit) should have growth_limit = base_size
-                    if (track == null || track.isAuto()) {
-                        growthLimits.set(i, currentSize);
-                    }
-                }
-            }
-        }
-
-        // 11.6 Maximise Tracks
-        // Per CSS Grid spec: When free space is infinite (MaxContent sizing),
-        // set all tracks to their growth limit directly.
-        if (availableGridSpace.width.isMaxContent()) {
-            for (int i = 0; i < sizes.size(); i++) {
-                float limit = growthLimits.getFloat(i);
-                float currentSize = sizes.getFloat(i);
-                // Set base_size to growth_limit (or stay at current if growth_limit is infinite)
-                if (!Float.isNaN(limit) && limit != Float.MAX_VALUE && !Float.isNaN(currentSize)) {
-                    sizes.set(i, Math.max(currentSize, limit));
-                } else if (Float.isNaN(currentSize)) {
-                    // null size means intrinsic track not yet resolved
-                    sizes.set(i, 0f);
-                }
-            }
-        }
-
-        // If container has definite available space, handle overflow/underflow for auto tracks
-        // This includes when nodeInnerSize is null but availableGridSpace is definite
-        float effectiveAvailableWidth = !Float.isNaN(nodeInnerSize.width)
-                                        ? nodeInnerSize.width - gap.width * (numColumns - 1)
-                                        : (!Float.isNaN(availableGridWidth)
-                                           ? availableGridWidth - gap.width * (numColumns - 1)
-                                           : -1);  // -1 means indefinite
-
-        if (effectiveAvailableWidth >= 0) {
-            // Before distributing free space, initialize null-sized auto tracks to 0
-            // This allows them to participate in space distribution
-            for (int i = 0; i < sizes.size(); i++) {
-                if (Float.isNaN(sizes.getFloat(i))) {
-                    // This is an auto track (implicit or explicit auto) - initialize to 0
-                    sizes.set(i, 0f);
-                }
-            }
-
-            // Recalculate total after initializing null tracks
-            float adjustedTotalTrackSize = 0;
-            for (float s : sizes) {
-                adjustedTotalTrackSize += (!Float.isNaN(s) ? s : 0);
-            }
-
-            float freeSpace = effectiveAvailableWidth - adjustedTotalTrackSize;
-
-            // CRITICAL FIX: Per CSS Grid spec and Rust Taffy's compute_free_space behavior:
-            // When the ORIGINAL availableSpace is MinContent (before clamping by maxSize),
-            // free space should be 0 - tracks should not be expanded even if availableGridSpace
-            // was clamped to Definite(maxSize). This ensures the grid computes its minimum content
-            // size correctly rather than filling up to maxSize.
-            // This check only applies when nodeInnerSize is indefinite (grid has no fixed size).
-            if (originalAvailableSpace.width.isMinContent() && Float.isNaN(nodeInnerSize.width)) {
-                freeSpace = 0f;
-            }
-
-            // Only grow, don't shrink below min-content
-            // Auto tracks' min size is their min-content contribution, which is their base size
-            // Per CSS Grid spec, when free space is negative, auto tracks don't shrink below min-content
-            //
-            // TWO PHASES per Rust:
-            // 1. maximise_tracks: distribute space up to growth_limit (for all containers with available space)
-            // 2. stretch_auto_tracks: additional stretch for auto tracks (only when container has DEFINITE SIZE)
-            if (freeSpace > 0) {
-                // Find tracks that can grow (auto, minmax with room to grow)
-                IntList growableTrackIndices = new IntArrayList();
-                int growExplicitStart = colCounts.negativeImplicit;
-                int growExplicitEnd = growExplicitStart + colCounts.explicit;
-
-                for (int i = 0; i < sizes.size(); i++) {
-                    // Determine track type using colCounts
-                    TrackSizingFunction track;
-                    if (i >= growExplicitStart && i < growExplicitEnd) {
-                        // Explicit track
-                        int templateIndex = i - growExplicitStart;
-                        track = (templateCols != null && templateIndex < templateCols.size())
-                                ? templateCols.get(templateIndex) : null;
-                    } else {
-                        // Implicit track (negative or positive)
-                        track = null;
-                    }
-                    float currentSize = sizes.getFloat(i);
-                    float limit = growthLimits.getFloat(i);
-
-                    // Track can grow if:
-                    // 1. It's an auto track (explicit or implicit)
-                    // 2. It's a minmax track with room to grow
-                    boolean canGrow = false;
-                    if (track != null && track.isAuto()) {
-                        canGrow = true;
-                    } else if (track == null) {
-                        canGrow = true;  // Implicit auto track
-                    } else if (track != null && track.isMinmax()) {
-                        // minmax track - check if it has a growth limit set and room to grow
-                        if (!Float.isNaN(currentSize) && !Float.isNaN(limit) && currentSize < limit) {
-                            canGrow = true;
-                        }
-                    }
-
-                    if (canGrow) {
-                        growableTrackIndices.add(i);
-                    }
-                }
-
-                if (!growableTrackIndices.isEmpty()) {
-                    // PHASE 1: maximise_tracks - distribute space up to growth_limit
-                    // This respects the fit_content_limited_growth_limit
-                    float remainingSpace = freeSpace;
-                    while (remainingSpace > 0.001f) {
-                        // Find tracks that can still grow (below their growth limit)
-                        IntList growableTracks = new IntArrayList();
-                        for (int j = 0; j < growableTrackIndices.size(); j++) {
-                            int i = growableTrackIndices.getInt(j);
-                            float currentSize = sizes.getFloat(i);
-                            float limit = growthLimits.getFloat(i);
-                            if (!Float.isNaN(currentSize) && !Float.isNaN(limit) && currentSize < limit - 0.001f) {
-                                growableTracks.add(i);
-                            }
-                        }
-
-                        if (growableTracks.isEmpty()) {
-                            break;
-                        }
-
-                        // Calculate how much to add to each track
-                        float extra = remainingSpace / growableTracks.size();
-                        float actuallyDistributed = 0f;
-
-                        for (int j = 0; j < growableTracks.size(); j++) {
-                            int i = growableTracks.getInt(j);
-                            float currentSize = sizes.getFloat(i);
-                            float limit = growthLimits.getFloat(i);
-                            if (!Float.isNaN(currentSize) && !Float.isNaN(limit)) {
-                                float maxGrow = limit - currentSize;
-                                float toAdd = Math.min(extra, maxGrow);
-                                sizes.set(i, currentSize + toAdd);
-                                actuallyDistributed += toAdd;
-                            }
-                        }
-
-                        remainingSpace -= actuallyDistributed;
-
-                        // Break if we didn't distribute anything (to avoid infinite loop)
-                        if (actuallyDistributed < 0.001f) {
-                            break;
-                        }
-                    }
-
-                    // PHASE 2: stretch_auto_tracks - only when:
-                    // 1. Container has definite size or min-size
-                    // 2. justifyContent is STRETCH (default for Grid)
-                    // Per CSS Grid spec, stretch_auto_tracks only applies when justify-content/align-content is stretch
-                    // 
-                    // Key difference from PHASE 1: stretch_auto_tracks recalculates free space from scratch
-                    // using axis_available_space_for_expansion (which is inner_node_size when definite).
-                    // This is NOT the remaining space from PHASE 1 - it's a fresh calculation.
-                    AlignContent justifyContent = style.justifyContent;  // AUTO/null means default = STRETCH for Grid
-                    boolean shouldStretch = (justifyContent == null || justifyContent == AlignContent.AUTO || justifyContent == AlignContent.STRETCH);
-                    if (!Float.isNaN(nodeInnerSize.width) && shouldStretch) {
-                        // Recalculate free space for stretch (not using remainingSpace from PHASE 1)
-                        float stretchUsedSpace = 0;
-                        for (float s : sizes) {
-                            stretchUsedSpace += (!Float.isNaN(s) ? s : 0);
-                        }
-                        float stretchFreeSpace = effectiveAvailableWidth - stretchUsedSpace;
-
-                        if (stretchFreeSpace > 0.001f) {
-                            // Find auto tracks only (not minmax tracks)
-                            List<Integer> autoTracks = new ArrayList<>();
-                            for (int i : growableTrackIndices) {
-                                TrackSizingFunction track;
-                                if (i >= growExplicitStart && i < growExplicitEnd) {
-                                    int templateIndex = i - growExplicitStart;
-                                    track = (templateCols != null && templateIndex < templateCols.size())
-                                            ? templateCols.get(templateIndex) : null;
-                                } else {
-                                    track = null;
-                                }
-
-                                if (track == null || track.isAuto()) {
-                                    autoTracks.add(i);
-                                }
-                            }
-
-                            if (!autoTracks.isEmpty()) {
-                                float extraPerTrack = stretchFreeSpace / autoTracks.size();
-                                for (int i : autoTracks) {
-                                    float currentSize = sizes.getFloat(i);
-                                    if (!Float.isNaN(currentSize)) {
-                                        sizes.set(i, currentSize + extraPerTrack);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // When freeSpace < 0, tracks stay at their base size (min-content for auto)
-            // This means the grid can overflow its available space
-        } else {
-            // When available space is indefinite (effectiveAvailableWidth < 0),
-            // Per CSS Grid spec and Rust's compute_free_space():
-            // - MinContent: free_space = 0 -> do NOT expand tracks
-            // - MaxContent: free_space = INFINITY -> expand tracks to growth_limit
-            // - Truly indefinite (no constraint): treat like MaxContent
-            //
-            // Only expand to growth_limit when:
-            // 1. MaxContent sizing mode (infinite free space)
-            // 2. Truly indefinite (no MinContent/MaxContent constraint)
-            // MinContent should NOT expand since free_space = 0
-            boolean shouldExpandToGrowthLimit = gridWidthSpace.isMaxContent() ||
-                                                (!gridWidthSpace.isMinContent() && !gridWidthSpace.isMaxContent() && !gridWidthSpace.isDefinite());
-            if (shouldExpandToGrowthLimit) {
-                for (int i = 0; i < sizes.size(); i++) {
-                    float limit = growthLimits.getFloat(i);
-                    float currentSize = sizes.getFloat(i);
-                    if (!Float.isNaN(limit) && limit != Float.MAX_VALUE && !Float.isNaN(currentSize) && limit > currentSize) {
-                        sizes.set(i, limit);
-                    }
-                }
-            }
-            // For MinContent: do nothing, keep base_size as-is
-        }
-
-        // Final pass: ensure no null values remain
-        for (int i = 0; i < sizes.size(); i++) {
-            if (Float.isNaN(sizes.getFloat(i))) {
-                sizes.set(i, 0f);
-            }
-        }
-
-        return sizes;
-    }
+    // === GR-01: flexible (fr) track intrinsic contributions (upstream #1019, #1084) ===
 
     /**
-     * Find the size of an fr unit for a definite container.
-     * Uses the algorithm from CSS Grid spec 11.7.1.
-     * If the product of the hypothetical fr size and any flexible track's flex factor
-     * is less than the track's base size, restart treating that track as inflexible.
-     * <p>
-     * Special case: If the sum of flex factors is less than 1, multiply the free space
-     * by that sum - this means tracks won't use all available space.
+     * Resolve the track sizing function of every track in one axis (explicit tracks from the
+     * template, implicit tracks from grid-auto-*), using the same cycling rules as the initial
+     * sizing pass.
      */
-    private float findSizeOfFrForDefinite(FloatList baseSizes, FloatList frValues, float spaceToFill) {
-        if (spaceToFill <= 0 || frValues.isEmpty()) return 0f;
-
-        // Use a copy to track which tracks are still flexible
-        boolean[] isFlexible = new boolean[frValues.size()];
-        for (int i = 0; i < frValues.size(); i++) {
-            isFlexible[i] = true;
-        }
-
-        float flexFraction;
-        boolean changed;
-
-        // Iterate until no tracks need to be made inflexible
-        do {
-            changed = false;
-
-            // Calculate hypothetical fr size from flexible tracks only
-            float flexibleFrSum = 0f;
-            float inflexibleSpaceUsed = 0f;
-
-            for (int i = 0; i < frValues.size(); i++) {
-                if (isFlexible[i]) {
-                    flexibleFrSum += frValues.getFloat(i);
-                } else {
-                    // Use base size for inflexible tracks
-                    inflexibleSpaceUsed += baseSizes.getFloat(i);
-                }
-            }
-
-            if (flexibleFrSum <= 0) {
-                return 0f;
-            }
-
-            float leftoverSpace = spaceToFill - inflexibleSpaceUsed;
-
-            // CSS Grid spec: If the sum of flex factors is less than 1, multiply the free space
-            // by that sum and use that as the hypothetical free space
-            if (flexibleFrSum < 1) {
-                // When fr sum < 1, each fr track gets fr * leftoverSpace, not filling all space
-                flexFraction = leftoverSpace;  // 1fr = leftoverSpace in this case
-            } else {
-                // Normal case: divide space by fr sum
-                flexFraction = leftoverSpace / flexibleFrSum;
-            }
-
-            // Check if any flexible track's hypothetical size is less than its base size
-            for (int i = 0; i < frValues.size(); i++) {
-                if (isFlexible[i]) {
-                    float hypotheticalSize = frValues.getFloat(i) * flexFraction;
-                    if (hypotheticalSize < baseSizes.getFloat(i)) {
-                        // Mark as inflexible and restart
-                        isFlexible[i] = false;
-                        changed = true;
-                    }
-                }
-            }
-        } while (changed);
-
-        return Math.max(0, flexFraction);
-    }
-
-    /**
-     * Determine (in each axis) whether the item crosses any flexible or intrinsic tracks.
-     * This is used by the re-run logic to decide whether sizing needs to be recalculated.
-     */
-    private void determineIfItemCrossesFlexibleOrIntrinsicTracks(
-        List<GridItem> items,
-        List<TrackSizingFunction> templateColumns,
-        List<TrackSizingFunction> autoColumns,
-        List<TrackSizingFunction> templateRows,
-        List<TrackSizingFunction> autoRows,
-        int numColumns,
-        int numRows,
-        TrackCounts colCounts,
-        TrackCounts rowCounts) {
-
-        for (int idx = 0; idx < items.size(); idx++) {
-            GridItem item = items.get(idx);
-            int col = getItemColumnWithCounts(item, idx, numColumns, colCounts);
-            int row = getItemRowWithCounts(item, idx, numRows, rowCounts);
-
-            // Check columns
-            item.crossesFlexibleColumn = false;
-            item.crossesIntrinsicColumn = false;
-            for (int c = col; c < col + item.columnSpan && c < numColumns; c++) {
-                TrackSizingFunction track = getTrackSizingFunctionForIndex(templateColumns, autoColumns, c, colCounts);
-                if (track != null) {
-                    if (track.isFr()) {
-                        item.crossesFlexibleColumn = true;
-                    }
-                    if (track.hasIntrinsicSizingFunction()) {
-                        item.crossesIntrinsicColumn = true;
-                    }
-                }
-            }
-
-            // Check rows
-            item.crossesFlexibleRow = false;
-            item.crossesIntrinsicRow = false;
-            for (int r = row; r < row + item.rowSpan && r < numRows; r++) {
-                TrackSizingFunction track = getTrackSizingFunctionForIndex(templateRows, autoRows, r, rowCounts);
-                if (track != null) {
-                    if (track.isFr()) {
-                        item.crossesFlexibleRow = true;
-                    }
-                    if (track.hasIntrinsicSizingFunction()) {
-                        item.crossesIntrinsicRow = true;
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Get the track sizing function for a given track index.
-     */
-    private TrackSizingFunction getTrackSizingFunctionForIndex(
+    private static List<TrackSizingFunction> resolveTrackSizingList(
         List<TrackSizingFunction> template,
-        List<TrackSizingFunction> auto,
-        int trackIndex,
-        TrackCounts counts) {
-        // The track index is in the explicit grid range if it's >= negativeImplicit and < negativeImplicit + explicit
+        List<TrackSizingFunction> autoTracks,
+        TrackCounts counts,
+        int numTracks) {
+        int autoCount = autoTracks != null ? autoTracks.size() : 0;
         int explicitStart = counts.negativeImplicit;
-        int explicitEnd = explicitStart + counts.explicit;
-
-        if (trackIndex >= explicitStart && trackIndex < explicitEnd) {
-            // Explicit track
-            int templateIndex = trackIndex - explicitStart;
-            if (template != null && templateIndex < template.size()) {
-                return template.get(templateIndex);
-            }
-        }
-
-        // Implicit track - use auto sizing
-        if (auto != null && !auto.isEmpty()) {
-            return auto.get(0);
-        }
-
-        // Default to auto
-        return TrackSizingFunction.auto();
-    }
-
-    /**
-     * 11.5.1 Shim baseline-aligned items so their intrinsic size contributions reflect their baseline alignment.
-     * <p>
-     * This method computes the baseline and baseline_shim for each item that participates in baseline alignment.
-     * Items are grouped by row, and within each row, items with align_self == BASELINE get their baselines computed.
-     * The baseline_shim acts as an extra top margin during track sizing and final positioning.
-     */
-    private void resolveItemBaselines(List<GridItem> items, FloatSize innerNodeSize) {
-        // Check if there are any baseline-aligned items
-        boolean hasBaselineItem = false;
-        for (GridItem item : items) {
-            if (item.alignSelf == AlignItems.BASELINE) {
-                hasBaselineItem = true;
-                break;
-            }
-        }
-        if (!hasBaselineItem) {
-            return;
-        }
-
-        // Sort items by row start position
-        List<GridItem> sortedItems = new ArrayList<>(items);
-        sortedItems.sort((a, b) -> {
-            int aRowStart = a.rowStart != null ? a.rowStart : 0;
-            int bRowStart = b.rowStart != null ? b.rowStart : 0;
-            return Integer.compare(aRowStart, bRowStart);
-        });
-
-        // Iterate over rows
-        int idx = 0;
-        while (idx < sortedItems.size()) {
-            int currentRow = sortedItems.get(idx).rowStart != null ? sortedItems.get(idx).rowStart : 0;
-
-            // Find all items in the current row
-            List<GridItem> rowItems = new ArrayList<>();
-            while (idx < sortedItems.size()) {
-                int rowStart = sortedItems.get(idx).rowStart != null ? sortedItems.get(idx).rowStart : 0;
-                if (rowStart != currentRow) break;
-                rowItems.add(sortedItems.get(idx));
-                idx++;
-            }
-
-            // Count how many items in this row are baseline aligned
-            int baselineItemCount = 0;
-            for (GridItem item : rowItems) {
-                if (item.alignSelf == AlignItems.BASELINE) {
-                    baselineItemCount++;
-                }
-            }
-
-            // If a row has one or zero items participating in baseline alignment then skip
-            if (baselineItemCount <= 1) {
-                continue;
-            }
-
-            // Compute the baselines of all items in the row (not just baseline-aligned ones)
-            // This is needed to calculate the max baseline for the row
-            for (GridItem item : rowItems) {
-                // Measure the item to get its baseline
-                LayoutOutput output = layoutComputer.performChildLayout(
-                    item.nodeId,
-                    new FloatSize(NaN, NaN),
-                    innerNodeSize,
-                    new TaffySize<>(AvailableSpace.minContent(), AvailableSpace.minContent()),
-                    SizingMode.INHERENT_SIZE,
-                    new TaffyLine<>(false, false)
-                );
-
-                float baselineValue = output.firstBaselines() != null ? output.firstBaselines().y : NaN;
-                float height = output.size().height;
-                float marginTop = item.margin != null ? item.margin.top : 0f;
-
-                // baseline = first_baseline.y or height, plus margin.top
-                item.baseline = (!Float.isNaN(baselineValue) ? baselineValue : height) + marginTop;
-            }
-
-            // Compute the max baseline of all items in the row
-            float rowMaxBaseline = 0f;
-            for (GridItem item : rowItems) {
-                if (!Float.isNaN(item.baseline)) {
-                    rowMaxBaseline = Math.max(rowMaxBaseline, item.baseline);
-                }
-            }
-
-            // Compute the baseline shim for each item in the row
-            for (GridItem item : rowItems) {
-                if (!Float.isNaN(item.baseline)) {
-                    item.baselineShim = rowMaxBaseline - item.baseline;
-                }
-            }
-        }
-    }
-
-    private FloatList calculateRowSizes(
-        TaffyStyle style,
-        FloatSize nodeInnerSize,
-        TaffySize<AvailableSpace> availableGridSpace,
-        FloatSize gap,
-        int numRows,
-        List<GridItem> items,
-        FloatList columnSizes,
-        TrackCounts colCounts,
-        TrackCounts rowCounts,
-        List<TrackSizingFunction> expandedRows) {
-
-        FloatList sizes = new FloatArrayList();
-
-        // Pre-compute item row indices ONCE (optimization)
-        int numColumns = columnSizes.size();
-        int[] itemRows = new int[items.size()];
-        for (int i = 0; i < items.size(); i++) {
-            itemRows[i] = getItemRowWithCounts(items.get(i), i, numColumns, rowCounts);
-        }
-
-        // Build row-to-items index map for O(1) lookup instead of O(items) scanning per row
-        // This reduces calculateAutoRowHeight from O(items*rows) to O(items+rows)
-        IntList[] itemIndicesByRow = new IntList[numRows];
-        for (int i = 0; i < numRows; i++) {
-            itemIndicesByRow[i] = new IntArrayList();
-        }
-        for (int i = 0; i < items.size(); i++) {
-            int row = itemRows[i];
-            if (row >= 0 && row < numRows) {
-                itemIndicesByRow[row].add(i);
-            }
-        }
-
-        // Use available grid space when node inner size is not definite
-        AvailableSpace gridHeightSpace = availableGridSpace.height;
-        float availableGridHeight = gridHeightSpace.intoOption();
-
-        float availableHeight = !Float.isNaN(nodeInnerSize.height)
-                                ? nodeInnerSize.height - gap.height * (numRows - 1)
-                                : (!Float.isNaN(availableGridHeight)
-                                   ? availableGridHeight - gap.height * (numRows - 1)
-                                   : 0);
-
-        float totalFr = 0f;
-        float usedSpace = 0;
-        int autoCount = 0;
-
-        // Get auto rows for implicit tracks
-        List<TrackSizingFunction> autoRows = style.getGridAutoRows();
-        int autoRowCount = (autoRows != null && !autoRows.isEmpty()) ? autoRows.size() : 0;
-        int explicitRowCount = (expandedRows != null) ? expandedRows.size() : 0;
-
-        // Use rowCounts to determine which tracks are explicit vs implicit
-        int negativeImplicitCount = rowCounts.negativeImplicit;
-        int explicitStart = negativeImplicitCount;
-        int explicitEnd = explicitStart + explicitRowCount;
-
-        // First pass: resolve fixed sizes and count fr units
-        for (int i = 0; i < numRows; i++) {
-            // Determine the track sizing function for this row
+        int templateSize = template != null ? template.size() : 0;
+        // The track template ends before the explicit grid does when grid-template-areas creates
+        // explicit tracks beyond it (unnamed "." cells or areas extending past the template). Those
+        // tracks are sized by grid-auto-* cycling from index 0, forming one contiguous run with the
+        // positive implicit grid (upstream initialize_grid_tracks' grid_area_tracks).
+        int templateEnd = explicitStart + templateSize;
+        List<TrackSizingFunction> tracks = new ArrayList<>(Math.max(1, numTracks));
+        for (int i = 0; i < numTracks; i++) {
             TrackSizingFunction track;
-            if (i >= explicitStart && i < explicitEnd && expandedRows != null) {
-                // Explicit track from grid-template-rows
-                int templateIndex = i - explicitStart;
-                track = expandedRows.get(templateIndex);
-            } else if (autoRowCount > 0) {
-                // Implicit track from grid-auto-rows (cycles through)
-                // For negative implicit tracks (i < explicitStart): cycle in reverse order
-                // For positive implicit tracks (i >= explicitEnd): cycle in forward order
+            if (i >= explicitStart && i < templateEnd) {
+                // Explicit track from the track template
+                track = template.get(i - explicitStart);
+            } else if (autoCount > 0) {
                 int implicitIndex;
                 if (i < explicitStart) {
-                    // Negative implicit: count backwards from explicit start
                     int distanceFromExplicit = explicitStart - i;
-                    implicitIndex = (autoRowCount - (distanceFromExplicit % autoRowCount)) % autoRowCount;
+                    implicitIndex = (autoCount - (distanceFromExplicit % autoCount)) % autoCount;
                 } else {
-                    // Positive implicit: cycle forward from index 0
-                    int distanceFromExplicit = i - explicitEnd;
-                    implicitIndex = distanceFromExplicit % autoRowCount;
+                    int distanceFromTemplate = i - templateEnd;
+                    implicitIndex = distanceFromTemplate % autoCount;
                 }
-                track = autoRows.get(implicitIndex);
+                track = autoTracks.get(implicitIndex);
             } else {
-                // No auto rows defined, default to auto
                 track = null;
             }
-
-            if (track != null && track.isFr()) {
-                totalFr += track.getFrValue();
-                sizes.add(NaN);
-            } else if (track == null || track.isAuto() || track.isMinContent() || track.isMaxContent()) {
-                // Auto or content-based track - will be resolved later
-                autoCount++;
-                sizes.add(NaN);
-            } else if (track.isMinmax()) {
-                // For minmax, check if max is flexible
-                TrackSizingFunction maxF = track.getMaxFunc();
-                if (maxF != null && maxF.isFr()) {
-                    totalFr += maxF.getFrValue();
-                    sizes.add(NaN);
-                } else if (maxF != null && maxF.isFixed()) {
-                    // Use the max size as the track size for now (simplified)
-                    float size = maxF.getFixedValue().resolveOrZero(nodeInnerSize.height);
-                    sizes.add(size);
-                    usedSpace += size;
-                } else {
-                    // Auto-like minmax - treat as auto
-                    autoCount++;
-                    sizes.add(NaN);
-                }
-            } else if (track.isFitContent()) {
-                // fit-content tracks are like auto but with a max limit
-                autoCount++;
-                sizes.add(NaN);
-            } else {
-                // Fixed track (length or percentage)
-                // If percentage and container height is indefinite, treat as auto per CSS Grid spec
-                if (track.isFixed() && track.getFixedValue() != null &&
-                    track.getFixedValue().isPercent() && Float.isNaN(nodeInnerSize.height)) {
-                    // Percentage track with indefinite container - treat as auto
-                    autoCount++;
-                    sizes.add(NaN);
-                } else {
-                    float size = resolveTrackSize(track, nodeInnerSize.height);
-                    sizes.add(size);
-                    usedSpace += size;
-                }
-            }
+            tracks.add(track);
         }
-
-        // Second pass: handle fr and auto tracks
-        // Per CSS Grid spec, fr units are equivalent to minmax(auto, Nfr)
-        // This means the track's minimum size is determined by its content (auto),
-        // and then it may grow larger based on the fr distribution.
-
-
-        if (totalFr > 0) {
-            if (!Float.isNaN(nodeInnerSize.height)) {
-                // Definite container - first calculate content-based sizes for fr tracks
-                // (implementing the "auto" part of minmax(auto, Nfr))
-                FloatList contentBasedSizes = new FloatArrayList();
-                for (int i = 0; i < sizes.size(); i++) {
-                    if (Float.isNaN(sizes.getFloat(i)) && expandedRows != null && i < expandedRows.size() && expandedRows.get(i).isFr()) {
-                        float contentHeight = calculateAutoRowHeight(items, columnSizes, nodeInnerSize, colCounts, gap.width, itemIndicesByRow[i]);
-                        contentBasedSizes.add(contentHeight);
-                    } else {
-                        contentBasedSizes.add(NaN);
-                    }
-                }
-
-                // Calculate fr sizes using an iterative approach similar to Rust's find_size_of_fr
-                // This handles the case where some tracks' content exceeds their fr-based allocation
-                float availableForFr = availableHeight - usedSpace;
-                float currentTotalFr = totalFr;
-                float usedByInflexible = 0f;
-                List<Boolean> isInflexible = new ArrayList<>();
-                for (int i = 0; i < sizes.size(); i++) {
-                    isInflexible.add(false);
-                }
-
-                // Iterative algorithm: tracks with content > fr*fraction become inflexible
-                boolean changed = true;
-                while (changed) {
-                    changed = false;
-                    float remainingForFr = availableForFr - usedByInflexible;
-                    float flexFraction = currentTotalFr > 0 ? remainingForFr / currentTotalFr : 0f;
-
-                    for (int i = 0; i < sizes.size(); i++) {
-                        if (Float.isNaN(sizes.getFloat(i)) && expandedRows != null && i < expandedRows.size() && expandedRows.get(i).isFr()) {
-                            if (!isInflexible.get(i)) {
-                                float frValue = expandedRows.get(i).getFrValue();
-                                float frBasedSize = frValue * flexFraction;
-                                float contentSize = contentBasedSizes.getFloat(i);
-
-                                // If content exceeds fr-based size, this track becomes inflexible
-                                if (!Float.isNaN(contentSize) && contentSize > frBasedSize) {
-                                    isInflexible.set(i, true);
-                                    usedByInflexible += contentSize;
-                                    currentTotalFr -= frValue;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Now set final sizes
-                float remainingForFr = availableForFr - usedByInflexible;
-                float flexFraction = currentTotalFr > 0 ? remainingForFr / currentTotalFr : 0f;
-
-                for (int i = 0; i < sizes.size(); i++) {
-                    if (Float.isNaN(sizes.getFloat(i))) {
-                        if (expandedRows != null && i < expandedRows.size() && expandedRows.get(i).isFr()) {
-                            if (isInflexible.get(i)) {
-                                // Use content size for inflexible tracks
-                                sizes.set(i, contentBasedSizes.getFloat(i));
-                            } else {
-                                // Use fr-based size for flexible tracks
-                                float frValue = expandedRows.get(i).getFrValue();
-                                float frBasedSize = frValue * flexFraction;
-                                float contentSize = contentBasedSizes.getFloat(i);
-                                // Final size = max(content, fr-based) per CSS Grid spec
-                                sizes.set(i, !Float.isNaN(contentSize) ? Math.max(contentSize, frBasedSize) : frBasedSize);
-                            }
-                        } else {
-                            float maxRowHeight = calculateAutoRowHeight(items, columnSizes, nodeInnerSize, colCounts, gap.width, itemIndicesByRow[i]);
-                            sizes.set(i, maxRowHeight);
-                        }
-                    }
-                }
-            } else {
-                // Indefinite container (MaxContent) - fr tracks without content get 0
-                // Calculate flex fraction based on item content (similar to columns)
-                float flexFraction = 0f;
-
-                // Pre-compute fr track info ONCE outside the item loop (optimization)
-                boolean[] isFrRow = new boolean[numRows];
-                float[] frRowValue = new float[numRows];
-                for (int r = 0; r < numRows; r++) {
-                    if (expandedRows != null && r < expandedRows.size() && expandedRows.get(r).isFr()) {
-                        isFrRow[r] = true;
-                        frRowValue[r] = expandedRows.get(r).getFrValue();
-                    }
-                }
-
-                // Check items that cross flexible rows
-                for (int itemIdx = 0; itemIdx < items.size(); itemIdx++) {
-                    GridItem item = items.get(itemIdx);
-                    int row = getItemRowWithCounts(item, itemIdx, columnSizes.size(), rowCounts);
-                    int span = item.rowSpan;
-
-                    // Check if this item crosses any fr tracks (O(1) lookup now)
-                    boolean crossesFr = false;
-                    float itemFrSum = 0f;
-
-                    for (int r = row; r < row + span && r < numRows; r++) {
-                        if (isFrRow[r]) {
-                            crossesFr = true;
-                            itemFrSum += frRowValue[r];
-                        }
-                    }
-
-                    if (crossesFr && !Float.isNaN(item.size.height)) {
-                        // Item has explicit height
-                        // Calculate flex fraction needed
-                        float usedByNonFr = 0f;
-                        for (int r = row; r < row + span && r < numRows; r++) {
-                            if (!isFrRow[r]) {
-                                float value = sizes.getFloat(r);
-                                usedByNonFr += !Float.isNaN(value) ? value : 0f;
-                            }
-                        }
-                        float leftover = item.size.height - usedByNonFr;
-                        if (leftover > 0 && itemFrSum > 0) {
-                            float itemFr = leftover / itemFrSum;
-                            flexFraction = Math.max(flexFraction, itemFr);
-                        }
-                    } else if (crossesFr) {
-                        // Measure content using cache
-                        int col = getItemColumnWithCounts(item, itemIdx, columnSizes.size(), colCounts);
-                        float colWidth = col < columnSizes.size() ? columnSizes.getFloat(col) : 0f;
-
-                        // Use cached contribution - key optimization!
-                        // Note: cached methods already include margin
-                        FloatSize availSpace = new FloatSize(colWidth, NaN);
-                        item.availableSpaceCache = availSpace;
-                        float contentHeight = item.getMaxContentContributionHeightCached(layoutComputer, availSpace, nodeInnerSize);
-
-                        float usedByNonFr = 0f;
-                        for (int r = row; r < row + span && r < numRows; r++) {
-                            if (!isFrRow[r]) {
-                                float value = sizes.getFloat(r);
-                                usedByNonFr += !Float.isNaN(value) ? value : 0f;
-                            }
-                        }
-                        float leftover = contentHeight - usedByNonFr;
-                        if (leftover > 0 && itemFrSum > 0) {
-                            float itemFr = leftover / itemFrSum;
-                            flexFraction = Math.max(flexFraction, itemFr);
-                        }
-                    }
-                }
-
-                // Apply flex fraction to fr tracks
-                for (int i = 0; i < sizes.size(); i++) {
-                    if (Float.isNaN(sizes.getFloat(i))) {
-                        if (expandedRows != null && i < expandedRows.size() && expandedRows.get(i).isFr()) {
-                            sizes.set(i, expandedRows.get(i).getFrValue() * flexFraction);
-                        } else {
-                            // Auto row - size based on content
-                            float maxRowHeight = calculateAutoRowHeight(items, columnSizes, nodeInnerSize, colCounts, gap.width, itemIndicesByRow[i]);
-                            sizes.set(i, maxRowHeight);
-                        }
-                    }
-                }
-            }
-        } else if (autoCount > 0 && !Float.isNaN(nodeInnerSize.height)) {
-            // No fr units but have auto tracks with definite container size
-            // 11.8 Stretch auto Tracks: expand auto tracks to fill remaining space
-
-            // Step 1: Calculate content size for all auto tracks
-            FloatList autoContentSizes = new FloatArrayList();
-            float autoContentTotal = 0f;
-            for (int i = 0; i < sizes.size(); i++) {
-                if (Float.isNaN(sizes.getFloat(i))) {
-                    float maxRowHeight = calculateAutoRowHeight(items, columnSizes, nodeInnerSize, colCounts, gap.width, itemIndicesByRow[i]);
-                    autoContentSizes.add(maxRowHeight);
-                    autoContentTotal += maxRowHeight;
-                } else {
-                    autoContentSizes.add(0f); // Placeholder for non-auto tracks
-                }
-            }
-
-            // Step 2: Calculate actual remaining space after content sizes
-            float totalUsed = usedSpace + autoContentTotal;
-            float freeSpace = availableHeight - totalUsed;
-
-            // Step 3: Distribute free space equally among auto tracks (only if positive)
-            float extraPerAutoTrack = freeSpace > 0 ? freeSpace / autoCount : 0f;
-
-            // Step 4: Set auto track sizes = content size + extra space
-            for (int i = 0; i < sizes.size(); i++) {
-                if (Float.isNaN(sizes.getFloat(i))) {
-                    float contentSize = autoContentSizes.getFloat(i);
-                    sizes.set(i, contentSize + extraPerAutoTrack);
-                }
-            }
-        } else if (autoCount > 0) {
-            // No fr units and indefinite container - calculate based on content
-            for (int i = 0; i < sizes.size(); i++) {
-                if (Float.isNaN(sizes.getFloat(i))) {
-                    float maxRowHeight = calculateAutoRowHeight(items, columnSizes, nodeInnerSize, colCounts, gap.width, itemIndicesByRow[i]);
-                    sizes.set(i, maxRowHeight);
-                }
-            }
-        }
-
-        // Final pass: ensure no null values remain (fallback for edge cases)
-        for (int i = 0; i < sizes.size(); i++) {
-            if (Float.isNaN(sizes.getFloat(i))) {
-                // Calculate auto row height as fallback
-                float maxRowHeight = calculateAutoRowHeight(items, columnSizes, nodeInnerSize, colCounts, gap.width, itemIndicesByRow[i]);
-                sizes.set(i, maxRowHeight); // Use actual content height, can be 0 for empty rows
-            }
-        }
-
-        return sizes;
+        return tracks;
     }
 
-    private float calculateAutoRowHeight(List<GridItem> items, FloatList columnSizes, FloatSize nodeInnerSize, TrackCounts colCounts, float columnGap, IntList rowItemIndices) {
-        float maxRowHeight = 0;
-
-        // Only iterate over items that belong to this row (O(items_in_row) instead of O(all_items))
-        for (int idx = 0; idx < rowItemIndices.size(); idx++) {
-            int i = rowItemIndices.getInt(idx);
-            GridItem item = items.get(i);
-            float height;
-
-                // Calculate minimum size from padding+border (size cannot be less than this)
-                float itemPaddingBorderHeight = (item.padding != null ? item.padding.top + item.padding.bottom : 0f)
-                                                + (item.border != null ? item.border.top + item.border.bottom : 0f);
-
-                // Get margin axis sums using the Rust logic:
-                // - Horizontal percentage margins resolve to 0 to avoid cyclic dependency
-                // - Vertical percentage margins resolve against inner_node_width
-                FloatSize marginAxisSums = item.getMarginAxisSumsWithBaselineShims(nodeInnerSize.width);
-
-                // Get grid area size for this item (track size, not including margins)
-                int col = getItemColumnWithCounts(item, i, columnSizes.size(), colCounts);
-                float gridAreaWidth = 0f;
-                int endCol = Math.min(col + item.columnSpan, columnSizes.size());
-                for (int c = col; c < endCol; c++) {
-                    gridAreaWidth += columnSizes.getFloat(c);
-                }
-                // Add gaps between spanned columns
-                int numGaps = Math.max(0, endCol - col - 1);
-                gridAreaWidth += numGaps * columnGap;
-
-                FloatSize gridAreaSize = new FloatSize(gridAreaWidth, NaN);
-
-                // Compute known dimensions using the proper method that respects item's percentage sizes
-                FloatSize itemKnownDimensions = computeItemKnownDimensions(item, gridAreaSize, nodeInnerSize);
-
-                // If item has explicit height (from its size or computed from aspect ratio)
-                if (!Float.isNaN(itemKnownDimensions.height)) {
-                    float effectiveHeight = Math.max(itemKnownDimensions.height, itemPaddingBorderHeight);
-                    height = effectiveHeight + marginAxisSums.height;
-                } else {
-                    // Check if item is a scroll container (overflow: scroll, hidden, or clip)
-                    // Per CSS Grid spec, scroll containers have automatic minimum size of 0
-                    boolean isScrollContainer = item.overflow != null &&
-                                                (item.overflow.y == Overflow.HIDDEN || item.overflow.y == Overflow.SCROLL ||
-                                                 item.overflow.y == Overflow.CLIP);
-
-                    // For scroll containers, we use automatic minimum size of 0 ONLY when
-                    // the grid container has a definite height (the scroll container will be stretched).
-                    // When sizing under max-content constraint (nodeInnerSize.height == null),
-                    // we need to measure the actual content.
-                    if (isScrollContainer && !Float.isNaN(nodeInnerSize.height)) {
-                        // Automatic minimum size for scroll containers is 0
-                        // (will be stretched to fill available space later)
-                        height = marginAxisSums.height;
-                    } else {
-                        // Otherwise measure the content using cache
-                        // IMPORTANT: Pass gridAreaWidth (grid area size), not itemWidth (which is already minus margins)
-                        // The computeKnownDimensions inside will subtract margins again if needed
-
-                        // Use cached contribution - key optimization!
-                        // Note: cached methods already include margin
-                        FloatSize availSpace = new FloatSize(gridAreaWidth, NaN);
-                        item.availableSpaceCache = availSpace;
-                        height = item.getMaxContentContributionHeightCached(layoutComputer, availSpace, nodeInnerSize);
-                    }
-                }
-
-                maxRowHeight = Math.max(maxRowHeight, height);
-        }
-
-        return maxRowHeight;
-    }
-
-    private void placeItems(
-        List<GridItem> items,
-        FloatList columnSizes,
-        FloatList rowSizes,
-        FloatSize gap,
-        FloatRect contentBoxInset,
-        FloatSize nodeInnerSize,
-        TaffyStyle containerStyle,
-        TrackCounts colCounts,
-        TrackCounts rowCounts,
-        boolean isRtl) {
-
-        int numColumns = columnSizes.size();
-        int numRows = rowSizes.size();
-
-        // Count non-collapsed tracks (size > 0) for alignment calculations
-        // Collapsed tracks (from auto-fit) don't participate in content alignment
-        int nonCollapsedColumns = 0;
-        for (float colSize : columnSizes) {
-            if (colSize > 0) nonCollapsedColumns++;
-        }
-        int nonCollapsedRows = 0;
-        for (float rowSize : rowSizes) {
-            if (rowSize > 0) nonCollapsedRows++;
-        }
-
-        // Default alignment from container
-        AlignItems defaultAlignItems = containerStyle.getAlignItems();
-        AlignItems defaultJustifyItems = containerStyle.justifyItems;
-
-        // Calculate total track sizes (only non-collapsed tracks contribute to used space)
-        float totalColumnSize = 0;
-        for (float colSize : columnSizes) {
-            totalColumnSize += colSize;
-        }
-        // Only count gaps between non-collapsed tracks
-        totalColumnSize += gap.width * Math.max(0, nonCollapsedColumns - 1);
-
-        float totalRowSize = 0;
-        for (float rowSize : rowSizes) {
-            totalRowSize += rowSize;
-        }
-        totalRowSize += gap.height * Math.max(0, nonCollapsedRows - 1);
-
-        // Calculate free space for content alignment (can be negative)
-        float innerWidth = !Float.isNaN(nodeInnerSize.width) ? nodeInnerSize.width : totalColumnSize;
-        float innerHeight = !Float.isNaN(nodeInnerSize.height) ? nodeInnerSize.height : totalRowSize;
-        float freeSpaceWidth = innerWidth - totalColumnSize;
-        float freeSpaceHeight = innerHeight - totalRowSize;
-
-        // Calculate content alignment offsets (use non-collapsed track counts)
-        float contentOffsetX = calculateContentAlignmentOffset(containerStyle.getJustifyContent(), freeSpaceWidth, nonCollapsedColumns);
-        float contentOffsetY = calculateContentAlignmentOffset(containerStyle.getAlignContent(), freeSpaceHeight, nonCollapsedRows);
-
-        // In RTL, 'start' and 'end' for justify-content are flipped along the inline axis.
-        // For RTL, we need to adjust contentOffsetX:
-        // - START/FLEX_START: items start from right edge, contentOffsetX = 0 (no initial offset from right)
-        // - END/FLEX_END: items end at left edge, contentOffsetX = freeSpaceWidth (offset from right)
-        // Note: The RTL coordinate transformation in the trackX calculation handles the mirroring.
-        if (isRtl) {
-            JustifyContent justifyContent = containerStyle.getJustifyContent();
-            if (justifyContent == null || justifyContent == JustifyContent.START || justifyContent == JustifyContent.FLEX_START) {
-                // For RTL START: items align to inline-start (right edge), no offset
-                contentOffsetX = 0;
-            } else if (justifyContent == JustifyContent.END || justifyContent == JustifyContent.FLEX_END) {
-                // For RTL END: items align to inline-end (left edge), offset by free space
-                contentOffsetX = freeSpaceWidth;
-            }
-            // CENTER, SPACE_BETWEEN, SPACE_AROUND, SPACE_EVENLY remain symmetric
-        }
-
-        // Calculate gap adjustments for space-between, space-around, space-evenly (use non-collapsed track counts)
-        float adjustedGapX = calculateAdjustedGap(containerStyle.getJustifyContent(), freeSpaceWidth, nonCollapsedColumns, gap.width);
-        float adjustedGapY = calculateAdjustedGap(containerStyle.getAlignContent(), freeSpaceHeight, nonCollapsedRows, gap.height);
-
-        for (int i = 0; i < items.size(); i++) {
-            GridItem item = items.get(i);
-
-            int col = getItemColumnWithCounts(item, i, numColumns, colCounts);
-            int row = getItemRowWithCounts(item, i, numColumns, rowCounts);
-
-            // Calculate span - number of tracks item covers
-            int colSpan = item.columnSpan;
-            int rowSpan = item.rowSpan;
-
-            // Clamp to available tracks
-            if (col + colSpan > numColumns) colSpan = numColumns - col;
-            if (row + rowSpan > numRows) rowSpan = numRows - row;
-            if (colSpan < 1) colSpan = 1;
-            if (rowSpan < 1) rowSpan = 1;
-
-            // Track size (available space for item) - sum of spanned tracks plus gaps between them
-            // Only add gaps between non-collapsed tracks
-            float trackWidth = 0;
-            boolean firstNonCollapsedInSpan = true;
-            for (int c = 0; c < colSpan; c++) {
-                if (col + c < numColumns) {
-                    float colSize = columnSizes.getFloat(col + c);
-                    if (colSize > 0) {
-                        if (!firstNonCollapsedInSpan) {
-                            trackWidth += adjustedGapX;
-                        }
-                        trackWidth += colSize;
-                        firstNonCollapsedInSpan = false;
-                    }
-                }
-            }
-
-            // Get track position with content alignment offset
-            // Only add gap after non-collapsed tracks
-            // For RTL, column indices are logical (counting from inline-start), so we mirror the x-coordinate.
-            float trackX;
-            if (isRtl) {
-                // Offset of this track area from inline-start (which is the right edge in RTL)
-                float startOffset = 0;
-                boolean prevColNonCollapsed = false;
-                for (int c = 0; c < col; c++) {
-                    float colSize = columnSizes.getFloat(c);
-                    boolean isNonCollapsed = colSize > 0;
-                    if (isNonCollapsed && prevColNonCollapsed) {
-                        startOffset += adjustedGapX;
-                    }
-                    startOffset += colSize;
-                    if (isNonCollapsed) {
-                        prevColNonCollapsed = true;
-                    }
-                }
-                if (col < numColumns && columnSizes.getFloat(col) > 0 && prevColNonCollapsed) {
-                    startOffset += adjustedGapX;
-                }
-
-                // Mirror into left-origin coordinates
-                // For RTL, contentOffsetX represents offset from inline-end (left edge),
-                // so we subtract it from the right side calculation
-                trackX = contentBoxInset.left + (innerWidth - contentOffsetX - startOffset - trackWidth);
-            } else {
-                // LTR: Calculate from left edge (original logic)
-                trackX = contentBoxInset.left + contentOffsetX;
-                boolean prevColNonCollapsed = false;
-                for (int c = 0; c < col; c++) {
-                    float colSize = columnSizes.getFloat(c);
-                    boolean isNonCollapsed = colSize > 0;
-                    // Add gap before this track if both previous and current are non-collapsed
-                    if (isNonCollapsed && prevColNonCollapsed) {
-                        trackX += adjustedGapX;
-                    }
-                    trackX += colSize;
-                    if (isNonCollapsed) {
-                        prevColNonCollapsed = true;
-                    }
-                }
-                // Add initial offset if the item's column is non-collapsed and there were previous non-collapsed columns
-                if (col < numColumns && columnSizes.getFloat(col) > 0 && prevColNonCollapsed) {
-                    trackX += adjustedGapX;
-                }
-            }
-
-            float trackY = contentBoxInset.top + contentOffsetY;
-            boolean prevRowNonCollapsed = false;
-            for (int r = 0; r < row; r++) {
-                float rowSize = rowSizes.getFloat(r);
-                boolean isNonCollapsed = rowSize > 0;
-                if (isNonCollapsed && prevRowNonCollapsed) {
-                    trackY += adjustedGapY;
-                }
-                trackY += rowSize;
-                if (isNonCollapsed) {
-                    prevRowNonCollapsed = true;
-                }
-            }
-            if (row < numRows && rowSizes.getFloat(row) > 0 && prevRowNonCollapsed) {
-                trackY += adjustedGapY;
-            }
-
-            float trackHeight = 0;
-            firstNonCollapsedInSpan = true;
-            for (int r = 0; r < rowSpan; r++) {
-                if (row + r < numRows) {
-                    float rowSize = rowSizes.getFloat(row + r);
-                    if (rowSize > 0) {
-                        if (!firstNonCollapsedInSpan) {
-                            trackHeight += adjustedGapY;
-                        }
-                        trackHeight += rowSize;
-                        firstNonCollapsedInSpan = false;
-                    }
-                }
-            }
-
-            // Re-resolve margin with track width (percentage margins are relative to grid area width)
-            TaffyTree tree = layoutComputer.getTree();
-            TaffyStyle childStyle = tree.getStyle(item.nodeId);
-            TaffyRect<LengthPercentageAuto> marginStyle = childStyle.getMargin();
-            FloatRect margin = Resolve.resolveRectLpaOrZero(marginStyle, trackWidth);
-
-            // Check if margins are auto (affects stretch behavior)
-            boolean hasHorizontalAutoMargin = marginStyle.left.isAuto() || marginStyle.right.isAuto();
-            boolean hasVerticalAutoMargin = marginStyle.top.isAuto() || marginStyle.bottom.isAuto();
-
-            // Determine alignment following CSS Grid spec (alignment.rs):
-            // Re-read raw alignment from style (not the merged value from item)
-            // 1. Child's explicit alignment (alignSelf/justifySelf)
-            // 2. Container's alignment (alignItems/justifyItems) - passed as defaultAlignItems/defaultJustifyItems
-            // 3. If both are null, apply special rules based on aspectRatio/explicit size
-            AlignItems childAlignSelf = childStyle.getAlignSelf();
-            AlignItems childJustifySelf = childStyle.justifySelf;
-
-            AlignItems alignY = childAlignSelf;
-            if (alignY == null || alignY == AlignItems.AUTO) {
-                alignY = defaultAlignItems;
-            }
-            if (alignY == null || alignY == AlignItems.AUTO) {
-                // Per CSS Grid spec: If height is set OR aspect-ratio is set, default is START, otherwise STRETCH
-                alignY = (!Float.isNaN(item.size.height) || (item.aspectRatio != null && !Float.isNaN(item.aspectRatio))) ? AlignItems.START : AlignItems.STRETCH;
-            }
-
-            AlignItems alignX = childJustifySelf;
-            if (alignX == null || alignX == AlignItems.AUTO) {
-                alignX = defaultJustifyItems;
-            }
-            if (alignX == null || alignX == AlignItems.AUTO) {
-                // Per CSS Grid spec: If width is set, default is START, otherwise STRETCH
-                alignX = (!Float.isNaN(item.size.width)) ? AlignItems.START : AlignItems.STRETCH;
-            }
-
-            // Per CSS Grid spec: auto margins prevent stretch
-            // When margin is auto, the item should use its content size and auto margins absorb free space
-            boolean stretchWidth = alignX == AlignItems.STRETCH && !hasHorizontalAutoMargin;
-            boolean stretchHeight = alignY == AlignItems.STRETCH && !hasVerticalAutoMargin;
-
-            // Available space after margin
-            float availableWidth = trackWidth - margin.left - margin.right;
-            float availableHeight = trackHeight - margin.top - margin.bottom;
-
-            // Calculate minimum size from padding+border (size cannot be less than this)
-            float itemPaddingBorderWidth = (item.padding != null ? item.padding.left + item.padding.right : 0f)
-                                           + (item.border != null ? item.border.left + item.border.right : 0f);
-            float itemPaddingBorderHeight = (item.padding != null ? item.padding.top + item.padding.bottom : 0f)
-                                            + (item.border != null ? item.border.top + item.border.bottom : 0f);
-
-            // Calculate size based on alignment
-            float width, height;
-
-            if (!Float.isNaN(item.size.width)) {
-                // Explicit size (but must be at least padding+border)
-                width = Math.max(item.size.width, itemPaddingBorderWidth);
-            } else if (stretchWidth) {
-                // Stretch to fill
-                width = availableWidth;
-            } else {
-                // Content-based size (START, CENTER, END, or has auto margin) - measure child
-                LayoutOutput output = layoutComputer.performChildLayout(
-                    item.nodeId,
-                    new FloatSize(NaN, NaN),
-                    nodeInnerSize,
-                    new TaffySize<>(AvailableSpace.definite(availableWidth), AvailableSpace.definite(availableHeight)),
-                    SizingMode.INHERENT_SIZE,
-                    new TaffyLine<>(false, false)
-                );
-                width = output.size().width;
-            }
-
-            // Reapply aspect ratio after width is determined
-            // If aspect_ratio is set and height is not explicitly set, calculate height from width
-            float heightFromAspectRatio = NaN;
-            if (item.aspectRatio != null && !Float.isNaN(item.aspectRatio) && Float.isNaN(item.size.height)) {
-                heightFromAspectRatio = width / item.aspectRatio;
-            }
-
-            if (!Float.isNaN(item.size.height)) {
-                // Explicit size (but must be at least padding+border)
-                height = Math.max(item.size.height, itemPaddingBorderHeight);
-            } else if (!Float.isNaN(heightFromAspectRatio)) {
-                // Height from aspect ratio
-                height = heightFromAspectRatio;
-            } else if (stretchHeight) {
-                // Stretch to fill
-                height = availableHeight;
-            } else {
-                // Content-based size (START, CENTER, END, or has auto margin) - measure child with known width
-                LayoutOutput output = layoutComputer.performChildLayout(
-                    item.nodeId,
-                    new FloatSize(width, NaN),
-                    nodeInnerSize,
-                    new TaffySize<>(AvailableSpace.definite(width), AvailableSpace.definite(availableHeight)),
-                    SizingMode.INHERENT_SIZE,
-                    new TaffyLine<>(false, false)
-                );
-                height = output.size().height;
-            }
-
-            // Reapply aspect ratio after height is determined (for cases where width is not set but height is)
-            if (item.aspectRatio != null && !Float.isNaN(item.aspectRatio) && Float.isNaN(item.size.width) && !Float.isNaN(item.size.height)) {
-                width = height * item.aspectRatio;
-            }
-
-            // Apply min/max constraints
-            width = TaffyMath.clamp(width, item.minSize.width, item.maxSize.width);
-            height = TaffyMath.clamp(height, item.minSize.height, item.maxSize.height);
-
-            // Calculate auto margin values - auto margins absorb free space
-            float freeSpaceX = availableWidth - width;
-            float freeSpaceY = availableHeight - height;
-            int horizontalAutoMarginCount = (marginStyle.left.isAuto() ? 1 : 0) + (marginStyle.right.isAuto() ? 1 : 0);
-            int verticalAutoMarginCount = (marginStyle.top.isAuto() ? 1 : 0) + (marginStyle.bottom.isAuto() ? 1 : 0);
-            float horizontalAutoMarginSize = horizontalAutoMarginCount > 0 ? Math.max(0, freeSpaceX) / horizontalAutoMarginCount : 0;
-            float verticalAutoMarginSize = verticalAutoMarginCount > 0 ? Math.max(0, freeSpaceY) / verticalAutoMarginCount : 0;
-
-            // Resolve final margins (auto margins get the computed value)
-            float marginLeft = marginStyle.left.isAuto() ? horizontalAutoMarginSize : margin.left;
-            float marginRight = marginStyle.right.isAuto() ? horizontalAutoMarginSize : margin.right;
-            float marginTop = marginStyle.top.isAuto() ? verticalAutoMarginSize : margin.top;
-            float marginBottom = marginStyle.bottom.isAuto() ? verticalAutoMarginSize : margin.bottom;
-
-            // Calculate position based on alignment
-            float x = trackX + marginLeft;
-            float y = trackY + marginTop;
-
-            // Adjust x based on justify (horizontal alignment) - only if no auto margins
-            if (!hasHorizontalAutoMargin) {
-                // In RTL, START/END are swapped: START = right (inline-start), END = left (inline-end)
-                // Since trackX is already the left edge of the track in screen coordinates,
-                // we need to adjust the alignment behavior for RTL:
-                // - START/FLEX_START in RTL: item aligns to right edge of track = x += freeSpaceX
-                // - END/FLEX_END in RTL: item aligns to left edge of track = x += 0
-                // - CENTER: x += freeSpaceX / 2 (symmetric)
-                if (isRtl) {
-                    switch (alignX) {
-                        case CENTER:
-                            x += freeSpaceX / 2;
-                            break;
-                        case START:
-                        case FLEX_START:
-                            // In RTL, START is the right edge of the track
-                            x += freeSpaceX;
-                            break;
-                        case END:
-                        case FLEX_END:
-                        case STRETCH:
-                        default:
-                            // In RTL, END is the left edge of the track (where trackX points)
-                            // x stays at start (trackX + marginLeft)
-                            break;
-                    }
-                } else {
-                    // LTR: original behavior
-                    switch (alignX) {
-                        case CENTER:
-                            x += freeSpaceX / 2;
-                            break;
-                        case END:
-                        case FLEX_END:
-                            x += freeSpaceX;
-                            break;
-                        case START:
-                        case FLEX_START:
-                        case STRETCH:
-                        default:
-                            // x stays at start
-                            break;
-                    }
-                }
-            }
-
-            // Adjust y based on align (vertical alignment) - only if no auto margins
-            if (!hasVerticalAutoMargin) {
-                switch (alignY) {
-                    case CENTER:
-                        y += freeSpaceY / 2;
-                        break;
-                    case END:
-                    case FLEX_END:
-                        y += freeSpaceY;
-                        break;
-                    case BASELINE:
-                        // For baseline alignment, add the baseline shim which acts as extra top margin
-                        y += item.baselineShim;
-                        break;
-                    case START:
-                    case FLEX_START:
-                    case STRETCH:
-                    default:
-                        // y stays at start
-                        break;
-                }
-            }
-
-            item.location = new FloatPoint(x, y);
-
-            // Apply relative position inset offset
-            // For position: relative, inset values offset the item from its natural position
-            if (item.position == TaffyPosition.RELATIVE && item.inset != null) {
-                // Horizontal inset: use left, or -right if left is not set
-                float insetLeft = item.inset.left.maybeResolve(trackWidth);
-                float insetRight = item.inset.right.maybeResolve(trackWidth);
-                float insetX = 0f;
-                if (!Float.isNaN(insetLeft)) {
-                    insetX = insetLeft;
-                } else if (!Float.isNaN(insetRight)) {
-                    insetX = -insetRight;
-                }
-
-                // Vertical inset: use top, or -bottom if top is not set
-                float insetTop = item.inset.top.maybeResolve(trackHeight);
-                float insetBottom = item.inset.bottom.maybeResolve(trackHeight);
-                float insetY = 0f;
-                if (!Float.isNaN(insetTop)) {
-                    insetY = insetTop;
-                } else if (!Float.isNaN(insetBottom)) {
-                    insetY = -insetBottom;
-                }
-
-                item.location = new FloatPoint(x + insetX, y + insetY);
-            }
-
-            item.computedSize = new FloatSize(width, height);
-            // Update item margin with resolved values for final layout
-            item.margin = new FloatRect(marginLeft, marginRight, marginTop, marginBottom);
-
-            // Perform final child layout with known dimensions to trigger recursive layout
-            layoutComputer.performChildLayout(
-                item.nodeId,
-                new FloatSize(width, height),  // known dimensions
-                new FloatSize(trackWidth, trackHeight),  // parent inner size
-                new TaffySize<>(AvailableSpace.definite(width), AvailableSpace.definite(height)),
-                SizingMode.INHERENT_SIZE,
-                new TaffyLine<>(false, false)
-            );
-        }
-    }
-
-    private void performFinalLayout(List<GridItem> items) {
-        TaffyTree tree = layoutComputer.getTree();
-
+    /**
+     * Sizes the items within their grid areas, places them there and lays them out.
+     *
+     * @return what they contribute to the scrollable overflow, relative to the padding box
+     */
+    private FloatRect placeItems(List<GridItem> items, TaffyStyle containerStyle, TaffyDirection direction,
+                                 TrackCounts colCounts, TrackCounts rowCounts, GridAxisLines columnLines,
+                                 GridAxisLines rowLines, FloatPoint paddingBoxOrigin,
+                                 ScrollableOverflowUtil.Container overflowContainer) {
+        FloatRect overflowRect = FloatRect.zero();
         for (GridItem item : items) {
-            FloatSize scrollbarSize = new FloatSize(
-                item.overflow.y == Overflow.SCROLL ? item.scrollbarWidth : 0f,
-                item.overflow.x == Overflow.SCROLL ? item.scrollbarWidth : 0f
-            );
-
-            Layout layout = new Layout(
-                item.order,
-                item.location,
-                item.computedSize,
-                item.computedSize,
-                scrollbarSize,
-                item.border,
-                item.padding,
-                item.margin
-            );
-
-            tree.setUnroundedLayout(item.nodeId, layout);
+            int column = colCounts.ozLineToNextTrack(item.columnStart);
+            int row = rowCounts.ozLineToNextTrack(item.rowStart);
+            FloatLine columns = columnLines.between(column, column + item.columnSpan, NaN, NaN);
+            FloatLine rows = rowLines.between(row, row + item.rowSpan, NaN, NaN);
+            Layout layout = placeItem(item, containerStyle, direction,
+                new FloatRect(columns.start, columns.end, rows.start, rows.end));
+            overflowRect = ScrollableOverflowUtil.union(overflowRect, ScrollableOverflowUtil.computeContribution(
+                new FloatPoint(layout.location().x - paddingBoxOrigin.x, layout.location().y - paddingBoxOrigin.y),
+                layout.size(), layout.scrollableOverflow().rect(), layout.border(), item.overflow, overflowContainer,
+                layout.margin()));
         }
+        return overflowRect;
     }
 
-    private void layoutAbsoluteChildren(
-        NodeId node,
-        FloatSize containerSize,
-        FloatRect border,
-        float scrollbarGutterX,
-        float scrollbarGutterY,
-        TrackCounts colCounts,
-        TrackCounts rowCounts,
-        FloatList columnOffsets,
-        FloatList rowOffsets,
-        boolean isRtl) {
+    /** Upstream {@code align_and_position_item}. */
+    private Layout placeItem(GridItem item, TaffyStyle containerStyle, TaffyDirection direction, FloatRect area) {
         TaffyTree tree = layoutComputer.getTree();
+        TaffyStyle style = tree.getStyle(item.nodeId);
+        // The grid area is the containing block of the item, so its percentages resolve against it (upstream #960).
+        FloatSize areaSize = new FloatSize(area.right - area.left, area.bottom - area.top);
+        FloatRect padding = item.resolvePadding(areaSize);
+        FloatRect border = item.resolveBorder(areaSize);
+        FloatRect margin = Resolve.maybeResolveRectLpa(style.getMargin(), areaSize.width);
+        boolean hasAutoMarginX = Float.isNaN(margin.left) || Float.isNaN(margin.right);
+        boolean hasAutoMarginY = Float.isNaN(margin.top) || Float.isNaN(margin.bottom);
+        FloatSize available = new FloatSize(
+            Math.max(areaSize.width - zeroIfNaN(margin.left) - zeroIfNaN(margin.right), 0f),
+            Math.max(areaSize.height - zeroIfNaN(margin.top) - zeroIfNaN(margin.bottom) - item.baselineShim, 0f));
 
-        for (NodeId childId : tree.getChildren(node)) {
-            TaffyStyle childStyle = tree.getStyle(childId);
-            if (childStyle.getPosition() != TaffyPosition.ABSOLUTE) continue;
-            if (childStyle.getBoxGenerationMode() == BoxGenerationMode.NONE) continue;
+        TaffyDirection itemDirection = layoutComputer.resolveDirection(item.nodeId);
+        AlignItems justifySelf = AlignmentHelper.resolveSelfRelative(
+            AlignmentHelper.isUnset(style.justifySelf) ? containerStyle.justifyItems : style.justifySelf,
+            itemDirection, direction, true);
+        AlignItems alignSelf = AlignmentHelper.resolveSelfRelative(
+            AlignmentHelper.isUnset(style.getAlignSelf()) ? containerStyle.getAlignItems() : style.getAlignSelf(),
+            itemDirection, direction, false);
 
-            // Resolve grid placement for absolute positioned items
-            TaffyLine<GridPlacement> gridCol = childStyle.gridColumn;
-            TaffyLine<GridPlacement> gridRow = childStyle.gridRow;
+        ItemSize itemSize = new ItemSize(item, areaSize, available,
+            justifySelf == AlignItems.STRETCH && !hasAutoMarginX, alignSelf == AlignItems.STRETCH && !hasAutoMarginY);
+        if (AlignmentHelper.isUnset(justifySelf) || AlignmentHelper.isNormal(justifySelf)) {
+            justifySelf = itemSize.isStretchedByDefault(true) ? AlignItems.STRETCH : AlignItems.START;
+        }
+        if (AlignmentHelper.isUnset(alignSelf) || AlignmentHelper.isNormal(alignSelf)) {
+            alignSelf = itemSize.isStretchedByDefault(false) ? AlignItems.STRETCH : AlignItems.START;
+        }
+        FloatSize knownSize = itemSize.resolve(
+            justifySelf == AlignItems.STRETCH && !hasAutoMarginX, alignSelf == AlignItems.STRETCH && !hasAutoMarginY);
 
-            // Calculate grid area based on grid placement
-            FloatRect gridArea = resolveAbsoluteGridArea(
-                gridCol, gridRow,
-                colCounts, rowCounts,
-                columnOffsets, rowOffsets,
-                containerSize, border,
-                scrollbarGutterX, scrollbarGutterY
-            );
+        LayoutOutput output = layoutComputer.layoutItem(
+            item.nodeId,
+            RunMode.PERFORM_LAYOUT,
+            SizingMode.INHERENT_SIZE,
+            RequestedAxis.BOTH,
+            knownSize,
+            itemSize.heightIsMeasured ? LayoutInput.INDEFINITE_HEIGHT : LayoutInput.DEFINITE,
+            areaSize,
+            new TaffySize<>(AvailableSpace.definite(available.width), AvailableSpace.definite(available.height)));
+        FloatSize size = itemSize.orContentSize(knownSize, output.size());
 
-            float areaWidth = gridArea.right - gridArea.left;
-            float areaHeight = gridArea.bottom - gridArea.top;
+        FloatLine marginX = resolveAutoMargins(areaSize.width, size.width, margin.left, margin.right);
+        FloatLine marginY = resolveAutoMargins(areaSize.height - item.baselineShim, size.height, margin.top,
+            margin.bottom);
+        float x = area.left + alignWithinArea(areaSize.width, size.width, marginX, justifySelf, direction.isRtl());
+        float y = area.top + alignWithinArea(areaSize.height, size.height,
+            new FloatLine(marginY.start + item.baselineShim, marginY.end), alignSelf, false);
 
-            TaffyRect<LengthPercentageAuto> insetStyle = childStyle.getInset();
-            float left = insetStyle.left.maybeResolve(areaWidth);
-            float right = insetStyle.right.maybeResolve(areaWidth);
-            float top = insetStyle.top.maybeResolve(areaHeight);
-            float bottom = insetStyle.bottom.maybeResolve(areaHeight);
+        // The baseline of the container ignores the relative offset (upstream #1323).
+        item.yPosition = y;
+        item.height = size.height;
+        item.baseline = BaselineHelper.childFirstBaseline(output, item.overflow.y.isScrollContainer());
+        if (item.position == TaffyPosition.RELATIVE) {
+            FloatPoint offset = LayoutComputer.relativeOffset(style.getInset(), areaSize, direction.isRtl());
+            x += offset.x;
+            y += offset.y;
+        }
 
-            FloatRect margin = Resolve.resolveRectLpaOrZero(childStyle.getMargin(), areaWidth);
-            FloatRect itemPadding = Resolve.resolveRectOrZero(childStyle.getPadding(), areaWidth);
-            FloatRect itemBorder = Resolve.resolveRectOrZero(childStyle.getBorder(), areaWidth);
+        Layout layout = new Layout(
+            item.order,
+            new FloatPoint(x, y),
+            size,
+            // The legacy content size of a grid item is its own size.
+            size,
+            output.scrollableOverflow(),
+            new FloatSize(
+                item.overflow.y == Overflow.SCROLL ? style.getScrollbarWidth() : 0f,
+                item.overflow.x == Overflow.SCROLL ? style.getScrollbarWidth() : 0f),
+            border,
+            padding,
+            new FloatRect(marginX.start, marginX.end, marginY.start, marginY.end));
+        tree.setUnroundedLayout(item.nodeId, layout);
+        return layout;
+    }
 
-            FloatSize paddingBorderSum = new FloatSize(
-                itemPadding.left + itemPadding.right + itemBorder.left + itemBorder.right,
-                itemPadding.top + itemPadding.bottom + itemBorder.top + itemBorder.bottom
-            );
+    private static float zeroIfNaN(float value) {
+        return Float.isNaN(value) ? 0f : value;
+    }
 
-            Float aspectRatio = childStyle.getAspectRatio();
-            FloatSize boxSizingAdj = childStyle.getBoxSizing() == BoxSizing.CONTENT_BOX
-                                     ? paddingBorderSum
-                                     : FloatSize.ZERO;
+    /** Margins that are {@code auto} share the free space. */
+    private static FloatLine resolveAutoMargins(float areaSize, float size, float marginStart, float marginEnd) {
+        int autoCount = (Float.isNaN(marginStart) ? 1 : 0) + (Float.isNaN(marginEnd) ? 1 : 0);
+        float freeSpace = areaSize - size - zeroIfNaN(marginStart) - zeroIfNaN(marginEnd);
+        float autoMargin = autoCount == 0 ? 0f : Math.max(freeSpace, 0f) / autoCount;
+        return new FloatLine(
+            Float.isNaN(marginStart) ? autoMargin : marginStart,
+            Float.isNaN(marginEnd) ? autoMargin : marginEnd);
+    }
 
-            FloatSize styleSize = maybeAdd(maybeApplyAspectRatio(
-                Resolve.maybeResolveSize(childStyle.getSize(), new FloatSize(areaWidth, areaHeight)),
-                aspectRatio), boxSizingAdj);
-            FloatSize minSz = maybeMax(maybeAdd(maybeApplyAspectRatio(
-                Resolve.maybeResolveSize(childStyle.getMinSize(), new FloatSize(areaWidth, areaHeight)),
-                aspectRatio), boxSizingAdj), paddingBorderSum);
-            FloatSize maxSz = maybeAdd(maybeApplyAspectRatio(
-                Resolve.maybeResolveSize(childStyle.getMaxSize(), new FloatSize(areaWidth, areaHeight)),
-                aspectRatio), boxSizingAdj);
+    /** The physical position of an item within its grid area. {@code reversed} is set if the area starts on the right. */
+    private static float alignWithinArea(float areaSize, float size, FloatLine margin, AlignItems alignment,
+                                         boolean reversed) {
+        float end = areaSize - size - margin.end;
+        return switch (AlignmentHelper.resolveSelfSafety(alignment, size + margin.sum() > areaSize)) {
+            case CENTER -> (margin.start + end) / 2f;
+            case END, FLEX_END -> reversed ? margin.start : end;
+            default -> reversed ? end : margin.start;
+        };
+    }
 
-            FloatSize knownDimensions = maybeClamp(styleSize, minSz, maxSz);
+    /** The size of an item within its grid area. */
+    private final class ItemSize {
+        private final GridItem item;
+        private final FloatSize areaSize;
+        private final FloatSize available;
+        /** Whether an explicit {@code stretch} alignment applies, which wins over the aspect ratio of the item. */
+        private final boolean explicitlyStretchesWidth;
+        private final boolean explicitlyStretchesHeight;
+        private final FloatSize preferredSize;
+        private final SizingKeyword.Resolution widthKeyword;
+        private final SizingKeyword.Resolution heightKeyword;
+        /** Whether the height comes from the content, which makes it no basis for percentages inside of the item. */
+        boolean heightIsMeasured;
 
-            // Size from inset (when both left/right or top/bottom are set)
-            // Per CSS spec, width from inset is applied first
-            if (Float.isNaN(knownDimensions.width) && !Float.isNaN(left) && !Float.isNaN(right)) {
-                knownDimensions = new FloatSize(
-                    Math.max(0, areaWidth - left - right - margin.left - margin.right),
-                    knownDimensions.height
-                );
-            }
+        ItemSize(GridItem item, FloatSize areaSize, FloatSize available, boolean explicitlyStretchesWidth,
+                 boolean explicitlyStretchesHeight) {
+            this.item = item;
+            this.areaSize = areaSize;
+            this.available = available;
+            this.explicitlyStretchesWidth = explicitlyStretchesWidth;
+            this.explicitlyStretchesHeight = explicitlyStretchesHeight;
+            this.preferredSize = item.resolveSpecifiedSize(areaSize);
+            this.widthKeyword = SizingKeyword.resolve(item.rawSize.width, available.width, areaSize.width);
+            this.heightKeyword = SizingKeyword.resolve(item.rawSize.height, available.height, areaSize.height);
+        }
 
-            // Reapply aspect ratio after width is determined from inset
-            // If aspect_ratio is set, and we now have width but no height, calculate height from width
-            if (aspectRatio != null && !Float.isNaN(aspectRatio) && !Float.isNaN(knownDimensions.width) && Float.isNaN(knownDimensions.height)) {
-                knownDimensions = new FloatSize(
-                    knownDimensions.width,
-                    knownDimensions.width / aspectRatio
-                );
-            }
+        /** Whether {@code normal} alignment stretches the item, instead of placing it at the start of its area. */
+        boolean isStretchedByDefault(boolean inlineAxis) {
+            if (item.isReplaced) return false;
+            if (inlineAxis) return Float.isNaN(preferredSize.width) && !item.rawSize.width.isSizingKeyword();
+            return Float.isNaN(preferredSize.height) && !item.rawSize.height.isSizingKeyword()
+                   && Float.isNaN(item.aspectRatio);
+        }
 
-            // Only apply height from inset if height is still not determined (after aspect_ratio)
-            if (Float.isNaN(knownDimensions.height) && !Float.isNaN(top) && !Float.isNaN(bottom)) {
-                knownDimensions = new FloatSize(
-                    knownDimensions.width,
-                    Math.max(0, areaHeight - top - bottom - margin.top - margin.bottom)
-                );
-            }
+        /** The size that the item is laid out with. An axis that its layout sizes to the content is NaN. */
+        FloatSize resolve(boolean stretchesWidth, boolean stretchesHeight) {
+            FloatSize paddingBorder = item.paddingBorderSize(areaSize);
+            FloatSize minSize = item.resolveMinSize(areaSize);
+            FloatSize maxSize = item.resolveMaxSize(areaSize);
+            boolean hasAspectRatio = Resolve.isTransferableAspectRatio(item.aspectRatio);
+            float definiteWidth = definiteSize(preferredSize.width, paddingBorder.width, widthKeyword,
+                explicitlyStretchesWidth, available.width);
+            float definiteHeight = definiteSize(preferredSize.height, paddingBorder.height, heightKeyword,
+                explicitlyStretchesHeight, available.height);
+            AvailableSpace widthSpace = widthKeyword != null && widthKeyword.isMeasure()
+                ? widthKeyword.getMeasureAvailableSpace() : AvailableSpace.definite(available.width);
+            AvailableSpace heightSpace = heightKeyword != null && heightKeyword.isMeasure()
+                ? heightKeyword.getMeasureAvailableSpace() : AvailableSpace.definite(available.height);
 
-            // Reapply aspect ratio after height is determined from inset (for width calculation)
-            if (aspectRatio != null && !Float.isNaN(aspectRatio) && !Float.isNaN(knownDimensions.height) && Float.isNaN(knownDimensions.width)) {
-                knownDimensions = new FloatSize(
-                    knownDimensions.height * aspectRatio,
-                    knownDimensions.height
-                );
-            }
-
-            LayoutOutput output = layoutComputer.performChildLayout(
-                childId,
-                knownDimensions,
-                new FloatSize(areaWidth, areaHeight),
-                new TaffySize<>(AvailableSpace.definite(areaWidth), AvailableSpace.definite(areaHeight)),
-                SizingMode.INHERENT_SIZE,
-                new TaffyLine<>(false, false)
-            );
-
-            FloatSize finalSize = maybeClamp(
-                new FloatSize(
-                    !Float.isNaN(knownDimensions.width) ? knownDimensions.width : output.size().width,
-                    !Float.isNaN(knownDimensions.height) ? knownDimensions.height : output.size().height
-                ),
-                minSz, maxSz
-            );
-
-            // Get alignment styles
-            AlignItems justifySelf = childStyle.justifySelf;
-            AlignItems alignSelf = childStyle.getAlignSelf();
-
-            // For RTL, we need to flip the grid area horizontally within the container
-            // grid-column: 1 in RTL means the rightmost column
-            FloatRect effectiveGridArea = gridArea;
-            if (isRtl) {
-                // In RTL, flip the left/right of the grid area
-                // gridArea.left becomes containerSize.width - gridArea.right
-                // gridArea.right becomes containerSize.width - gridArea.left
-                float newLeft = containerSize.width - gridArea.right;
-                float newRight = containerSize.width - gridArea.left;
-                effectiveGridArea = new FloatRect(newLeft, newRight, gridArea.top, gridArea.bottom);
-            }
-            float effectiveAreaWidth = effectiveGridArea.right - effectiveGridArea.left;
-
-            // Compute offset in horizontal axis
-            float xInArea;
-            if (!Float.isNaN(left)) {
-                xInArea = left + margin.left;
-            } else if (!Float.isNaN(right)) {
-                xInArea = effectiveAreaWidth - right - finalSize.width - margin.right;
+            float width;
+            boolean widthIsTransferred = false;
+            if (!Float.isNaN(definiteWidth)) {
+                width = definiteWidth;
+            } else if (hasAspectRatio && !Float.isNaN(definiteHeight)) {
+                width = definiteHeight * item.aspectRatio;
+                widthIsTransferred = true;
+            } else if (stretchesWidth) {
+                width = available.width;
+            } else if (hasAspectRatio || widthKeyword != null) {
+                width = measure(FloatSize.none(), widthSpace, heightSpace, RequestedAxis.HORIZONTAL);
             } else {
-                // Use alignment-based offset
-                float freeSpaceX = effectiveAreaWidth - finalSize.width - margin.left - margin.right;
-                if (justifySelf == AlignItems.END || justifySelf == AlignItems.FLEX_END) {
-                    xInArea = freeSpaceX + margin.left;
-                } else if (justifySelf == AlignItems.CENTER) {
-                    xInArea = freeSpaceX / 2 + margin.left;
-                } else {
-                    // START, FLEX_START, STRETCH, BASELINE - all start at margin.left
-                    xInArea = margin.left;
-                }
+                width = NaN;
+            }
+            width = TaffyMath.clamp(width, minSize.width, maxSize.width);
+            // The content keeps a transferred width from getting too small, unless the item has a minimum of its own
+            // (https://www.w3.org/TR/css-sizing-4/#aspect-ratio-minimum).
+            if (widthIsTransferred && minSize.width <= paddingBorder.width
+                && !item.overflow.x.isScrollContainer() && !item.overflow.y.isScrollContainer()) {
+                float minContent = measure(FloatSize.none(), AvailableSpace.MIN_CONTENT, AvailableSpace.MAX_CONTENT,
+                    RequestedAxis.HORIZONTAL);
+                width = TaffyMath.clamp(Math.max(width, minContent), minSize.width, maxSize.width);
             }
 
-            // Compute offset in vertical axis
-            float yInArea;
-            if (!Float.isNaN(top)) {
-                yInArea = top + margin.top;
-            } else if (!Float.isNaN(bottom)) {
-                yInArea = areaHeight - bottom - finalSize.height - margin.bottom;
+            float height;
+            if (!Float.isNaN(definiteHeight)) {
+                height = definiteHeight;
+            } else if (hasAspectRatio && !widthIsTransferred) {
+                height = width / item.aspectRatio;
+            } else if (stretchesHeight) {
+                height = available.height;
+            } else if (hasAspectRatio || heightKeyword != null) {
+                height = measure(new FloatSize(width, NaN),
+                    AvailableSpace.definite(Float.isNaN(width) ? available.width : width), heightSpace, RequestedAxis.VERTICAL);
+                heightIsMeasured = true;
             } else {
-                // Use alignment-based offset
-                float freeSpaceY = areaHeight - finalSize.height - margin.top - margin.bottom;
-                if (alignSelf == AlignItems.END || alignSelf == AlignItems.FLEX_END) {
-                    yInArea = freeSpaceY + margin.top;
-                } else if (alignSelf == AlignItems.CENTER) {
-                    yInArea = freeSpaceY / 2 + margin.top;
-                } else {
-                    // START, FLEX_START, STRETCH, BASELINE - all start at margin.top
-                    yInArea = margin.top;
-                }
+                height = NaN;
             }
+            return new FloatSize(width, TaffyMath.clamp(height, minSize.height, maxSize.height));
+        }
 
-            // Convert to container coordinates
-            float x = effectiveGridArea.left + xInArea;
-            float y = gridArea.top + yInArea;
+        FloatSize orContentSize(FloatSize knownSize, FloatSize contentSize) {
+            if (!Float.isNaN(knownSize.width) && !Float.isNaN(knownSize.height)) return knownSize;
+            FloatSize minSize = item.resolveMinSize(areaSize);
+            FloatSize maxSize = item.resolveMaxSize(areaSize);
+            return new FloatSize(
+                Float.isNaN(knownSize.width)
+                    ? TaffyMath.clamp(contentSize.width, minSize.width, maxSize.width) : knownSize.width,
+                Float.isNaN(knownSize.height)
+                    ? TaffyMath.clamp(contentSize.height, minSize.height, maxSize.height) : knownSize.height);
+        }
 
-            TaffyPoint<Overflow> overflow = childStyle.getOverflow();
-            FloatSize scrollbarSize = new FloatSize(
-                overflow.y == Overflow.SCROLL ? childStyle.getScrollbarWidth() : 0f,
-                overflow.x == Overflow.SCROLL ? childStyle.getScrollbarWidth() : 0f
-            );
+        private float definiteSize(float preferredSize, float paddingBorder, SizingKeyword.Resolution keyword,
+                                   boolean explicitlyStretches, float available) {
+            if (!Float.isNaN(preferredSize)) return Math.max(preferredSize, paddingBorder);
+            if (keyword != null) return keyword.isExact() ? keyword.getExactValue() : NaN;
+            return explicitlyStretches ? available : NaN;
+        }
 
-            Layout layout = new Layout(
-                0,
-                new FloatPoint(x, y),
-                finalSize,
-                output.contentSize(),
-                scrollbarSize,
-                itemBorder,
-                itemPadding,
-                margin
-            );
-
-            tree.setUnroundedLayout(childId, layout);
+        private float measure(FloatSize knownDimensions, AvailableSpace width, AvailableSpace height, RequestedAxis axis) {
+            return layoutComputer.measureChildSize(item.nodeId, knownDimensions, areaSize,
+                new TaffySize<>(width, height), SizingMode.INHERENT_SIZE, axis, TaffyLine.FALSE);
         }
     }
 
     /**
-     * Resolve the grid area for an absolutely positioned grid item.
-     * Per CSS Grid spec, if a placement is auto or refers to a non-existent line,
-     * the item is positioned against the grid container's padding edge.
+     * Lays out the absolutely positioned children. Their containing block is the grid area that they are placed in, and
+     * a line that is {@code auto} or outside of the grid stands for the edge of the padding box.
+     *
+     * @return what they contribute to the scrollable overflow, relative to the padding box
      */
-    private FloatRect resolveAbsoluteGridArea(
-        TaffyLine<GridPlacement> gridCol,
-        TaffyLine<GridPlacement> gridRow,
-        TrackCounts colCounts,
-        TrackCounts rowCounts,
-        FloatList columnOffsets,
-        FloatList rowOffsets,
-        FloatSize containerSize,
-        FloatRect border,
-        float scrollbarGutterX,
-        float scrollbarGutterY) {
+    private FloatRect layoutAbsoluteChildren(NodeId node, TaffyStyle containerStyle, TaffyDirection direction,
+                                             FloatRect paddingBox, TrackCounts colCounts, TrackCounts rowCounts,
+                                             GridAxisLines columnLines, GridAxisLines rowLines,
+                                             NamedLineResolver namedLineResolver) {
+        TaffyTree tree = layoutComputer.getTree();
+        OutOfFlowLayout outOfFlow =
+            new OutOfFlowLayout(layoutComputer, node, direction, containerStyle.getOverflow(), paddingBox);
+        List<NodeId> children = tree.getChildren(node);
+        for (int order = 0; order < children.size(); order++) {
+            NodeId child = children.get(order);
+            TaffyStyle style = tree.getStyle(child);
+            if (!style.getPosition().isOutOfFlow()) continue;
+            if (style.getBoxGenerationMode() == BoxGenerationMode.NONE) continue;
 
-        // Resolve column placement
-        Integer colStart = resolveAbsoluteGridLine(gridCol.start, gridCol.end, colCounts, true);
-        Integer colEnd = resolveAbsoluteGridLine(gridCol.end, gridCol.start, colCounts, false);
+            TaffyLine<GridPlacement> column = style.gridColumn;
+            TaffyLine<GridPlacement> row = style.gridRow;
+            if (hasNamedGridPlacement(column)) column = namedLineResolver.resolveColumnNames(column);
+            if (hasNamedGridPlacement(row)) row = namedLineResolver.resolveRowNames(row);
+            FloatLine columns = columnLines.between(
+                resolveAbsoluteGridLine(column.start, column.end, colCounts, true),
+                resolveAbsoluteGridLine(column.end, column.start, colCounts, false),
+                paddingBox.left, paddingBox.right);
+            FloatLine rows = rowLines.between(
+                resolveAbsoluteGridLine(row.start, row.end, rowCounts, true),
+                resolveAbsoluteGridLine(row.end, row.start, rowCounts, false),
+                paddingBox.top, paddingBox.bottom);
 
-        // Resolve row placement
-        Integer rowStart = resolveAbsoluteGridLine(gridRow.start, gridRow.end, rowCounts, true);
-        Integer rowEnd = resolveAbsoluteGridLine(gridRow.end, gridRow.start, rowCounts, false);
+            TaffyDirection childDirection = layoutComputer.resolveDirection(child);
+            AlignItems justifySelf = AlignmentHelper.resolveSelfRelative(
+                AlignmentHelper.isUnset(style.justifySelf) ? containerStyle.justifyItems : style.justifySelf,
+                childDirection, direction, true);
+            AlignItems alignSelf = AlignmentHelper.resolveSelfRelative(
+                AlignmentHelper.isUnset(style.getAlignSelf()) ? containerStyle.getAlignItems() : style.getAlignSelf(),
+                childDirection, direction, false);
+            outOfFlow.layout(child, order, new FloatRect(columns.start, columns.end, rows.start, rows.end),
+                OutOfFlowLayout.StaticPosition.of(columns.start, columns.end, justifySelf, direction.isRtl()),
+                OutOfFlowLayout.StaticPosition.of(rows.start, rows.end, alignSelf, false));
+        }
+        return outOfFlow.scrollableOverflow();
+    }
 
-        // Get offset values, falling back to border edges
-        float left = colStart != null && colStart >= 0 && colStart < columnOffsets.size()
-                     ? columnOffsets.getFloat(colStart)
-                     : border.left;
-        float right = colEnd != null && colEnd >= 0 && colEnd < columnOffsets.size()
-                      ? columnOffsets.getFloat(colEnd)
-                      : containerSize.width - border.right - scrollbarGutterX;
-        float top = rowStart != null && rowStart >= 0 && rowStart < rowOffsets.size()
-                    ? rowOffsets.getFloat(rowStart)
-                    : border.top;
-        float bottom = rowEnd != null && rowEnd >= 0 && rowEnd < rowOffsets.size()
-                       ? rowOffsets.getFloat(rowEnd)
-                       : containerSize.height - border.bottom - scrollbarGutterY;
-
-        return new FloatRect(left, right, top, bottom);
+    /**
+     * Whether a grid placement line contains a named line or named span that must be resolved via
+     * {@link NamedLineResolver} before the placement can be interpreted. Plain auto/line/span
+     * placements are left untouched and keep their existing semantics.
+     */
+    private static boolean hasNamedGridPlacement(TaffyLine<GridPlacement> placement) {
+        if (placement == null) return false;
+        GridPlacement start = placement.start;
+        GridPlacement end = placement.end;
+        return (start != null && (start.isNamedLine() || start.isNamedSpan()))
+               || (end != null && (end.isNamedLine() || end.isNamedSpan()));
     }
 
     /**
@@ -4693,202 +3096,7 @@ public class GridComputer {
         return null;
     }
 
-    /**
-     * Helper method to distribute space to tracks while respecting fit-content limits.
-     * Returns the remaining space that couldn't be distributed.
-     */
-    private float distributeSpaceToTracks(
-        float spaceToDistribute,
-        IntList targetTracks,
-        FloatList sizes,
-        Int2FloatMap fitContentLimits) {
-
-        float remaining = spaceToDistribute;
-
-        while (remaining > 0.001f) {
-            // Find tracks that can still grow (not at fit-content limit)
-            IntList growableTracks = new IntArrayList();
-            for (int c : targetTracks) {
-                float limit = fitContentLimits.get(c);
-                if (Float.isNaN(limit) || sizes.getFloat(c) < limit - 0.001f) {
-                    growableTracks.add(c);
-                }
-            }
-
-            if (growableTracks.isEmpty()) {
-                break;  // All tracks at limit
-            }
-
-            float extraPerTrack = remaining / growableTracks.size();
-            float distributed = 0f;
-
-            for (int c : growableTracks) {
-                float limit = fitContentLimits.get(c);
-                float currentSize = sizes.getFloat(c);
-                float increase = extraPerTrack;
-
-                if (!Float.isNaN(limit)) {
-                    // Limit growth for fit-content tracks
-                    float maxIncrease = limit - currentSize;
-                    increase = Math.min(increase, Math.max(0f, maxIncrease));
-                }
-
-                sizes.set(c, currentSize + increase);
-                distributed += increase;
-            }
-
-            remaining -= distributed;
-
-            // Prevent infinite loop if we can't distribute anything
-            if (distributed < 0.001f) {
-                break;
-            }
-        }
-
-        return remaining;
-    }
-
-    /**
-     * Distribute space to tracks while respecting growth limits.
-     * This follows the CSS Grid algorithm where space is distributed only to tracks
-     * that haven't reached their growth limit yet.
-     * Returns the remaining space that couldn't be distributed.
-     */
-    private float distributeSpaceWithGrowthLimit(
-        float spaceToDistribute,
-        IntList targetTracks,
-        FloatList sizes,
-        FloatList growthLimits) {
-
-        float remaining = spaceToDistribute;
-
-        while (remaining > 0.001f) {
-            // Find tracks that can still grow (not at growth limit)
-            IntList growableTracks = new IntArrayList();
-            for (int c : targetTracks) {
-                float currentSize = Float.isNaN(sizes.getFloat(c)) ? 0f : sizes.getFloat(c);
-                float limit = Float.isNaN(growthLimits.getFloat(c)) ? Float.MAX_VALUE : growthLimits.getFloat(c);
-
-                // Track can grow if it hasn't reached its limit
-                if (currentSize < limit - 0.001f) {
-                    growableTracks.add(c);
-                }
-            }
-
-            if (growableTracks.isEmpty()) {
-                break;  // All tracks at limit
-            }
-
-            float extraPerTrack = remaining / growableTracks.size();
-            float distributed = 0f;
-
-            for (int c : growableTracks) {
-                float currentSize = !Float.isNaN(sizes.getFloat(c)) ? sizes.getFloat(c) : 0f;
-                float limit = !Float.isNaN(growthLimits.getFloat(c)) ? growthLimits.getFloat(c) : Float.MAX_VALUE;
-
-                // Calculate maximum possible increase
-                float maxIncrease = limit - currentSize;
-                float increase = Math.min(extraPerTrack, Math.max(0f, maxIncrease));
-
-                sizes.set(c, currentSize + increase);
-                distributed += increase;
-            }
-
-            remaining -= distributed;
-
-            // Prevent infinite loop if we can't distribute anything
-            if (distributed < 0.001f) {
-                break;
-            }
-        }
-
-        return remaining;
-    }
-
-    /**
-     * Estimate the min-content contribution of a track based on span=1 items.
-     * This is used when we need to know a track's size before it has been formally computed.
-     */
-    private float estimateTrackMinContent(int trackIndex, List<GridItem> items, int numColumns, FloatSize nodeInnerSize, TrackCounts colCounts) {
-        float minContent = 0f;
-
-        for (int itemIdx = 0; itemIdx < items.size(); itemIdx++) {
-            GridItem item = items.get(itemIdx);
-            int col = getItemColumnWithCounts(item, itemIdx, numColumns, colCounts);
-            int span = item.columnSpan;
-
-            // Only consider span=1 items in this track
-            if (col == trackIndex && span == 1) {
-                // Horizontal percentage margins resolve to 0 in track sizing to avoid cyclic dependency
-                FloatSize marginAxisSums = item.getMarginAxisSumsWithBaselineShims(nodeInnerSize.width);
-                float itemMinWidth;
-
-                // Check item's min-size constraint first
-                float itemMinWidthConstraint = item.minSize != null && !Float.isNaN(item.minSize.width)
-                                               ? item.minSize.width + marginAxisSums.width
-                                               : 0f;
-
-                if (!Float.isNaN(item.size.width)) {
-                    itemMinWidth = item.size.width + marginAxisSums.width;
-                } else {
-                    // Measure min-content
-                    LayoutOutput minOutput = layoutComputer.performChildLayout(
-                        item.nodeId,
-                        new FloatSize(NaN, NaN),
-                        nodeInnerSize,
-                        new TaffySize<>(AvailableSpace.minContent(), AvailableSpace.maxContent()),
-                        SizingMode.INHERENT_SIZE,
-                        new TaffyLine<>(false, false)
-                    );
-                    itemMinWidth = minOutput.size().width + marginAxisSums.width;
-                }
-
-                // Apply min-size constraint
-                itemMinWidth = Math.max(itemMinWidth, itemMinWidthConstraint);
-                minContent = Math.max(minContent, itemMinWidth);
-            }
-        }
-
-        return minContent;
-    }
-
     // Helper methods
-
-    /**
-     * Get the matrix index for an item's column, using TrackCounts for coordinate conversion.
-     */
-    private int getItemColumnWithCounts(GridItem item, int index, int numColumns, TrackCounts colCounts) {
-        if (item.columnStart != null) {
-            return colCounts.ozLineToNextTrack(item.columnStart);
-        }
-        return index % numColumns;
-    }
-
-    /**
-     * Get the matrix index for an item's row, using TrackCounts for coordinate conversion.
-     */
-    private int getItemRowWithCounts(GridItem item, int index, int numColumns, TrackCounts rowCounts) {
-        if (item.rowStart != null) {
-            return rowCounts.ozLineToNextTrack(item.rowStart);
-        }
-        return index / numColumns;
-    }
-
-    private float resolveTrackSize(TrackSizingFunction track, float availableSize) {
-        if (track.isMinContent() || track.isMaxContent()) {
-            return 0; // Will be resolved based on content
-        }
-        if (track.isAuto()) {
-            return 0; // Will be resolved based on content
-        }
-        if (track.isFixed()) {
-            LengthPercentage lp = track.getFixedValue();
-            if (lp != null) {
-                return lp.resolveOrZero(availableSize);
-            }
-        }
-        return 0;
-    }
 
     private static FloatSize maybeApplyAspectRatio(FloatSize size, Float aspectRatio) {
         if (aspectRatio == null || Float.isNaN(aspectRatio)) return size;
@@ -4915,52 +3123,12 @@ public class GridComputer {
         );
     }
 
-    /**
-     * Clamp an AvailableSpace value by min and max size constraints.
-     * Matches Rust's maybe_clamp(min_size, max_size).maybe_max(padding_border_size) behavior.
-     * <p>
-     * If the available space is definite, it gets clamped. If it's min/max-content,
-     * we check if max_size is set - if so, we convert to definite(max_size) since
-     * that constrains the intrinsic sizing.
-     * <p>
-     * Note: This differs from Rust's maybe_clamp which preserves MinContent/MaxContent.
-     * However, Rust passes min_size and max_size separately to track_sizing_algorithm,
-     * where they are used for flexible track expansion and stretch. Our Java implementation
-     * uses a simpler approach where availableGridSpace includes the max_size constraint.
-     */
-    private static AvailableSpace clampAvailableSpace(
-        AvailableSpace availSpace,
-        float minSize,
-        float maxSize,
-        float paddingBorderSize) {
-        if (availSpace.isDefinite()) {
-            // Definite available space - clamp it
-            float value = availSpace.getValue();
-            if (!Float.isNaN(minSize)) {
-                value = Math.max(value, minSize);
-            }
-            if (!Float.isNaN(maxSize)) {
-                value = Math.min(value, maxSize);
-            }
-            // Apply padding_border_size minimum
-            if (!Float.isNaN(paddingBorderSize)) {
-                value = Math.max(value, paddingBorderSize);
-            }
-            return AvailableSpace.definite(value);
-        } else {
-            // Min/Max-content sizing
-            // If max-size is set, convert to definite to constrain intrinsic sizing
-            if (!Float.isNaN(maxSize)) {
-                float value = maxSize;
-                // Apply padding_border_size minimum
-                if (!Float.isNaN(paddingBorderSize)) {
-                    value = Math.max(value, paddingBorderSize);
-                }
-                return AvailableSpace.definite(value);
-            }
-            // Otherwise keep as min/max-content
-            return availSpace;
-        }
+    /** Only a definite available space is clamped, the constraints of an intrinsic size apply to its result. */
+    private static AvailableSpace clampAvailableSpace(AvailableSpace availableSpace, float minSize, float maxSize,
+                                                      float paddingBorder) {
+        if (!availableSpace.isDefinite()) return availableSpace;
+        return AvailableSpace.definite(
+            Math.max(TaffyMath.clamp(availableSpace.getValue(), minSize, maxSize), paddingBorder));
     }
 
     private static FloatSize maybeMax(FloatSize size, FloatSize min) {
@@ -4985,358 +3153,20 @@ public class GridComputer {
     /**
      * Compare two nullable Float values for equality with tolerance.
      */
-    private static boolean floatEquals(float a, float b) {
-        if (Float.isNaN(a) && Float.isNaN(b)) return true;
-        if (Float.isNaN(a) || Float.isNaN(b)) return false;
-        return Math.abs(a - b) < 0.001f;
-    }
 
     /**
-     * Calculate the initial offset for content alignment (align-content/justify-content)
+     * Resolve an explicit {@code normal} for grid content alignment to the grid default
+     * ({@code stretch}, upstream {@code grid_align_content} / #1255). The legacy
+     * {@link AlignContent#AUTO} sentinel is left untouched: it means "not specified" and keeps the
+     * pre-P5 grid default (auto tracks stretch, zero alignment offset).
      */
-    private float calculateContentAlignmentOffset(AlignContent alignment, float freeSpace, int numTracks) {
-        if (alignment == null || numTracks <= 0) {
-            return 0;
-        }
-
-        // For negative space, only CENTER and END can have non-zero offset
-        return switch (alignment) {
-            case CENTER -> freeSpace / 2;  // Works for both positive and negative space
-            case END, FLEX_END -> freeSpace;  // Works for both positive and negative space
-            case SPACE_AROUND -> {
-                // Only apply when positive space
-                if (freeSpace > 0) {
-                    yield freeSpace / (numTracks * 2);
-                }
-                yield 0;
-            }
-            case SPACE_EVENLY -> {
-                if (freeSpace > 0) {
-                    yield freeSpace / (numTracks + 1);
-                }
-                yield 0;
-            }
-            default -> 0;
-        };
+    private static AlignContent resolveGridContentAlignment(AlignContent alignment) {
+        return AlignmentHelper.resolveNormal(alignment, AlignContent.STRETCH);
     }
 
-    /**
-     * Calculate the initial offset for justify-content
-     */
-    private float calculateContentAlignmentOffset(JustifyContent alignment, float freeSpace, int numTracks) {
-        if (alignment == null || numTracks <= 0) {
-            return 0;
-        }
-
-        return switch (alignment) {
-            case CENTER -> freeSpace / 2;
-            case END, FLEX_END -> freeSpace;
-            case SPACE_AROUND -> {
-                if (freeSpace > 0) {
-                    yield freeSpace / (numTracks * 2);
-                }
-                yield 0;
-            }
-            case SPACE_EVENLY -> {
-                if (freeSpace > 0) {
-                    yield freeSpace / (numTracks + 1);
-                }
-                yield 0;
-            }
-            // STRETCH, START, FLEX_START, SPACE_BETWEEN: offset is 0 (content starts at the beginning)
-            // Per CSS Grid spec: stretch distributes space to tracks, not to gutters
-            // SPACE_BETWEEN also has offset 0 (first item at start, last at end)
-            case STRETCH, START, FLEX_START, SPACE_BETWEEN -> 0;
-        };
-    }
-
-    /**
-     * Calculate adjusted gap for space-between, space-around, space-evenly
-     */
-    private float calculateAdjustedGap(AlignContent alignment, float freeSpace, int numTracks, float originalGap) {
-        if (alignment == null || freeSpace <= 0 || numTracks <= 1) {
-            return originalGap;
-        }
-
-        return switch (alignment) {
-            case SPACE_BETWEEN ->
-                // All free space goes between tracks
-                originalGap + freeSpace / (numTracks - 1);
-            case SPACE_AROUND ->
-                // Each track gets freeSpace/(numTracks*2) on each side
-                // Gap between = original + 2 * (freeSpace / (numTracks*2)) = original + freeSpace/numTracks
-                originalGap + freeSpace / numTracks;
-            case SPACE_EVENLY ->
-                // Equal space between all
-                originalGap + freeSpace / (numTracks + 1);
-            default -> originalGap;
-        };
-    }
-
-    /**
-     * Calculate adjusted gap for justify-content
-     */
-    private float calculateAdjustedGap(JustifyContent alignment, float freeSpace, int numTracks, float originalGap) {
-        if (alignment == null || freeSpace <= 0 || numTracks <= 1) {
-            return originalGap;
-        }
-
-        return switch (alignment) {
-            case SPACE_BETWEEN -> originalGap + freeSpace / (numTracks - 1);
-            case SPACE_AROUND -> originalGap + freeSpace / numTracks;
-            case SPACE_EVENLY -> originalGap + freeSpace / (numTracks + 1);
-            // STRETCH, START, END, etc: no gap adjustment (space is distributed to tracks, not gutters)
-            case STRETCH, START, END, FLEX_START, FLEX_END, CENTER -> originalGap;
-        };
-    }
-
-    /**
-     * Get the definite value of a track sizing function.
-     * Returns the fixed size if track is a fixed length or resolvable percentage.
-     * Returns null for intrinsic sizing functions (auto, min-content, max-content, fr).
-     */
-    private float getTrackDefiniteValue(TrackSizingFunction track, float parentSize) {
-        if (track == null) {
-            return NaN;
-        }
-        if (track.isFixed()) {
-            return track.getFixedValue().maybeResolve(parentSize);
-        }
-        if (track.isMinmax()) {
-            // For minmax, use the max function's definite value if available
-            TrackSizingFunction maxFunc = track.getMaxFunc();
-            if (maxFunc != null && maxFunc.isFixed()) {
-                return maxFunc.getFixedValue().maybeResolve(parentSize);
-            }
-        }
-        // For auto, min-content, max-content, fr - return null
-        return NaN;
-    }
-
-    /**
-     * Estimate the height available for an item based on the row tracks it spans.
-     * If knownRowSizes is provided, uses the actual track sizes instead of template definitions.
-     * This is used for re-running column sizing after row sizing is complete.
-     */
-    private float estimateItemRowHeightWithKnownSizes(GridItem item, List<TrackSizingFunction> templateRows,
-                                                      List<TrackSizingFunction> autoRows, int numRows, float parentHeight, FloatSize gap,
-                                                      FloatList knownRowSizes) {
-        int row = item.rowStart;
-        int rowSpan = item.rowSpan;
-
-        if (row < 0) {
-            return NaN;  // Item not yet placed
-        }
-
-        // If we have known row sizes, use them directly
-        if (knownRowSizes != null && !knownRowSizes.isEmpty()) {
-            float totalHeight = 0f;
-            for (int r = row; r < row + rowSpan && r < knownRowSizes.size(); r++) {
-                totalHeight += knownRowSizes.getFloat(r);
-            }
-            // Add gaps between rows
-            if (rowSpan > 1 && gap != null && !Float.isNaN(gap.height)) {
-                totalHeight += gap.height * (rowSpan - 1);
-            }
-            return totalHeight;
-        }
-
-        int autoRowCount = (autoRows != null && !autoRows.isEmpty()) ? autoRows.size() : 0;
-        int explicitRowCount = (templateRows != null) ? templateRows.size() : 0;
-
-        float totalHeight = 0f;
-        boolean allDefinite = true;
-
-        for (int r = row; r < row + rowSpan && r < numRows; r++) {
-            TrackSizingFunction track;
-            if (r < explicitRowCount && templateRows != null) {
-                track = templateRows.get(r);
-            } else if (autoRowCount > 0) {
-                int implicitIndex = r - explicitRowCount;
-                track = autoRows.get(implicitIndex % autoRowCount);
-            } else {
-                track = null;  // Default to auto
-            }
-
-            float definiteValue = getTrackDefiniteValue(track, parentHeight);
-            if (!Float.isNaN(definiteValue)) {
-                totalHeight += definiteValue;
-            } else {
-                allDefinite = false;
-                break;
-            }
-        }
-
-        if (allDefinite) {
-            // Add gaps between rows
-            if (rowSpan > 1 && gap != null) {
-                totalHeight += gap.height * (rowSpan - 1);
-            }
-            return totalHeight;
-        }
-        return NaN;
-    }
-
-    /**
-     * Compute the available width for an item based on known column sizes.
-     * Similar to how Rust computes available space for items during re-run detection.
-     */
-    private float computeItemAvailableWidth(GridItem item, FloatList columnSizes, FloatSize gap) {
-        if (item.columnStart == null || item.columnStart < 0) {
-            return NaN;  // Item not yet placed
-        }
-
-        int column = item.columnStart;
-        int columnSpan = item.columnSpan;
-
-        if (columnSizes == null || columnSizes.isEmpty()) {
-            return NaN;
-        }
-
-        float totalWidth = 0f;
-        for (int c = column; c < column + columnSpan && c < columnSizes.size(); c++) {
-            totalWidth += columnSizes.getFloat(c);
-        }
-        // Add gaps between columns
-        if (columnSpan > 1 && gap.width > 0) {
-            totalWidth += gap.width * (columnSpan - 1);
-        }
-        return totalWidth;
-    }
-
-    /**
-     * Compute the available height for an item based on known row sizes.
-     * Similar to how Rust computes available space for items during re-run detection.
-     */
-    private float computeItemAvailableHeight(GridItem item, FloatList rowSizes, FloatSize gap) {
-        if (item.rowStart == null || item.rowStart < 0) {
-            return NaN;  // Item not yet placed
-        }
-
-        int row = item.rowStart;
-        int rowSpan = item.rowSpan;
-
-        if (rowSizes == null || rowSizes.isEmpty()) {
-            return NaN;
-        }
-
-        float totalHeight = 0f;
-        for (int r = row; r < row + rowSpan && r < rowSizes.size(); r++) {
-            totalHeight += rowSizes.getFloat(r);
-        }
-        // Add gaps between rows
-        if (rowSpan > 1 && gap.height > 0) {
-            totalHeight += gap.height * (rowSpan - 1);
-        }
-        return totalHeight;
-    }
-
-    /**
-     * Computes the known dimensions for an item based on its style, the grid area size, and aspect ratio.
-     * This mirrors Rust's GridItem::known_dimensions() method.
-     * <p>
-     * When measuring an item's intrinsic size contribution:
-     * 1. Resolve percentage sizes against the estimated grid area size
-     * 2. Apply aspect ratio to derive unknown dimensions from known ones
-     * 3. Apply stretch alignment if applicable
-     * <p>
-     * This is critical for items with percent heights and aspect-ratios, where the height
-     * might resolve to a definite value based on the grid area, and then the width can be
-     * derived from the aspect ratio.
-     */
-    private FloatSize computeItemKnownDimensions(
-        GridItem item,
-        FloatSize gridAreaSize,
-        FloatSize innerNodeSize) {
-        // Horizontal percentage margins resolve to 0 in track sizing to avoid cyclic dependency
-        FloatSize marginAxisSums = item.getMarginAxisSumsWithBaselineShims(innerNodeSize.width);
-        float marginsWidth = marginAxisSums.width;
-        float marginsHeight = marginAxisSums.height;
-
-        // Resolve padding and border against grid area size
-        float paddingBorderWidth = (item.padding != null ? item.padding.left + item.padding.right : 0f)
-                                   + (item.border != null ? item.border.left + item.border.right : 0f);
-        float paddingBorderHeight = (item.padding != null ? item.padding.top + item.padding.bottom : 0f)
-                                    + (item.border != null ? item.border.top + item.border.bottom : 0f);
-        FloatSize paddingBorderSize = new FloatSize(paddingBorderWidth, paddingBorderHeight);
-
-        // Box sizing adjustment
-        FloatSize boxSizingAdj = (item.boxSizing == BoxSizing.CONTENT_BOX)
-                                 ? paddingBorderSize
-                                 : FloatSize.ZERO;
-
-        // Resolve inherent size against grid area (not the initial nodeInnerSize)
-        // This is critical: percent sizes like height: 100% must be resolved against the grid area,
-        // not the container size that was used during item creation.
-        FloatSize rawResolved = Resolve.maybeResolveSize(item.rawSize, gridAreaSize);
-        FloatSize inherentSize = maybeAdd(maybeApplyAspectRatio(rawResolved, item.aspectRatio), boxSizingAdj);
-
-        float width = inherentSize.width;
-        float height = inherentSize.height;
-
-        // If size is still null, check if we can derive from aspect ratio
-        Float aspectRatio = item.aspectRatio;
-
-        // Apply aspect ratio (already done in maybeApplyAspectRatio above, but do again in case stretch applies)
-        if (aspectRatio != null && !Float.isNaN(aspectRatio) && aspectRatio > 0) {
-            if (!Float.isNaN(width) && Float.isNaN(height)) {
-                // width is known, derive height
-                height = width / aspectRatio;
-            } else if (!Float.isNaN(height) && Float.isNaN(width)) {
-                // height is known, derive width
-                width = height * aspectRatio;
-            }
-        }
-
-        // Apply stretch alignment if size is still null
-        float gridAreaMinusMarginsWidth = (!Float.isNaN(gridAreaSize.width))
-                                          ? gridAreaSize.width - marginsWidth : NaN;
-        float gridAreaMinusMarginsHeight = (!Float.isNaN(gridAreaSize.height))
-                                           ? gridAreaSize.height - marginsHeight : NaN;
-
-        if (Float.isNaN(width) && item.justifySelf == AlignItems.STRETCH) {
-            // Check if margins are not auto (auto margins prevent stretch)
-            // In our implementation, margins are already resolved to 0 if they were auto
-            width = gridAreaMinusMarginsWidth;
-            // Reapply aspect ratio
-            if (aspectRatio != null && !Float.isNaN(aspectRatio) && aspectRatio > 0 && !Float.isNaN(width) && Float.isNaN(height)) {
-                height = width / aspectRatio;
-            }
-        }
-
-        // Per CSS Grid spec: If item has aspectRatio and no explicit height, 
-        // vertical alignment defaults to START (not STRETCH).
-        // This prevents the aspectRatio from incorrectly calculating width from stretched height.
-        // See: https://www.w3.org/TR/css-grid-1/#grid-item-sizing
-        boolean shouldStretchHeight = item.alignSelf == AlignItems.STRETCH;
-        if (aspectRatio != null && !Float.isNaN(aspectRatio) && Float.isNaN(inherentSize.height)) {
-            // When aspectRatio is set and height is not explicit, default is START not STRETCH
-            shouldStretchHeight = false;
-        }
-
-        if (Float.isNaN(height) && shouldStretchHeight) {
-            height = gridAreaMinusMarginsHeight;
-            // Reapply aspect ratio
-            if (aspectRatio != null && !Float.isNaN(aspectRatio) && aspectRatio > 0 && !Float.isNaN(height) && Float.isNaN(width)) {
-                width = height * aspectRatio;
-            }
-        }
-
-        // Clamp by min/max size
-        if (!Float.isNaN(width) && item.minSize != null && !Float.isNaN(item.minSize.width)) {
-            width = Math.max(width, item.minSize.width);
-        }
-        if (!Float.isNaN(width) && item.maxSize != null && !Float.isNaN(item.maxSize.width)) {
-            width = Math.min(width, item.maxSize.width);
-        }
-        if (!Float.isNaN(height) && item.minSize != null && !Float.isNaN(item.minSize.height)) {
-            height = Math.max(height, item.minSize.height);
-        }
-        if (!Float.isNaN(height) && item.maxSize != null && !Float.isNaN(item.maxSize.height)) {
-            height = Math.min(height, item.maxSize.height);
-        }
-
-        return new FloatSize(width, height);
+    /** Resolves an explicit {@code normal} for grid content alignment to {@code stretch}. */
+    private static JustifyContent resolveGridContentAlignment(JustifyContent alignment) {
+        return AlignmentHelper.resolveNormal(alignment, JustifyContent.STRETCH);
     }
 
     // ---------------------------------------------------------------------
@@ -5373,7 +3203,7 @@ public class GridComputer {
             item.order = i;
             item.position = TaffyPosition.RELATIVE;
 
-            GridPlacementResult colPlacement = gc.parseGridPlacement(
+            GridPlacementResult colPlacement = parseGridPlacement(
                 child.getGridColumnStart(),
                 child.getGridColumnEnd(),
                 explicitColumnCount
@@ -5382,7 +3212,7 @@ public class GridComputer {
             item.columnEnd = colPlacement.endIndex;
             item.columnSpan = colPlacement.span;
 
-            GridPlacementResult rowPlacement = gc.parseGridPlacement(
+            GridPlacementResult rowPlacement = parseGridPlacement(
                 child.getGridRowStart(),
                 child.getGridRowEnd(),
                 explicitRowCount
@@ -5405,8 +3235,8 @@ public class GridComputer {
             expandedRows.add(TrackSizingFunction.auto());
         }
 
-        TrackCounts colCounts = gc.computeColumnCounts(items, expandedCols);
-        TrackCounts rowCounts = gc.computeRowCounts(items, expandedRows);
+        TrackCounts colCounts = estimateTrackCounts(items, expandedCols, explicitColumnCount, true);
+        TrackCounts rowCounts = estimateTrackCounts(items, expandedRows, explicitRowCount, false);
 
         gc.autoPlaceItems(items, containerStyle.gridAutoFlow, colCounts, rowCounts);
 

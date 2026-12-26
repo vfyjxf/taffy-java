@@ -270,7 +270,7 @@ public final class LengthPercentageAuto {
      * Resolve this length or return zero if unresolvable
      */
     public float resolveOrZero(float context) {
-        float resolved = maybeResolve(context);
+        float resolved = maybeResolve(Float.isNaN(context) ? 0f : context);
         return Float.isNaN(resolved) ? 0f : resolved;
     }
 

@@ -332,12 +332,12 @@ public final class TrackSizingFunction {
     }
 
     /**
-     * Returns true if this track sizing function depends on the parent size (uses percentage values).
+     * Returns true if this track sizing function depends on the parent size (a percentage or a calc expression).
      * This is used to determine if column/row sizing needs to be re-run after initial sizing.
      */
     public boolean usesPercentage() {
         return switch (type) {
-            case FIXED, FIT_CONTENT -> lengthValue != null && lengthValue.isPercent();
+            case FIXED, FIT_CONTENT -> lengthValue != null && (lengthValue.isPercent() || lengthValue.isCalc());
             case MINMAX -> (minFunc != null && minFunc.usesPercentage()) ||
                            (maxFunc != null && maxFunc.usesPercentage());
             default -> false;
