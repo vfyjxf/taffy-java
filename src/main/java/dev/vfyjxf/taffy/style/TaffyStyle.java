@@ -629,12 +629,6 @@ public final class TaffyStyle {
 
     public boolean getItemIsReplaced() {return itemIsReplaced;}
 
-    // TODO(T17/T4): upstream #1351 resolves the max-size basis of a grid item's minimum
-    // contribution against zero only for replaced elements (is_replaced), not for form controls.
-    // Java's minimum contribution has no "definite preferred size clamped by min/max" branch yet
-    // (#1022/#1282), so this distinction cannot be wired here.
-    // TODO(S19): upstream #1281 also uses is_replaced so that `normal` alignment does not stretch
-    // replaced grid items; Java has no Normal alignment semantics yet (S10).
     /**
      * Returns whether this is a compressible replaced element: a replaced element (image, video,
      * canvas, ...) or a form control with an intrinsic size. Replaced elements are implicitly

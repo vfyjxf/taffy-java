@@ -726,8 +726,8 @@ public class SizingKeywordP5Test {
         }
 
         @Test
-        @DisplayName("height: stretch does not stretch with auto cross margins")
-        void crossStretchDoesNotStretchWithAutoMargins() {
+        @DisplayName("height: stretch fills the container with auto cross margins treated as zero")
+        void crossStretchTreatsAutoMarginsAsZero() {
             RecordingMeasure measure = new RecordingMeasure(40f, 100f, 20f, 80f);
             Layout layout = rowLayout(300f, 100f, measure, style -> {
                 style.alignSelf = AlignItems.START;
@@ -737,8 +737,8 @@ public class SizingKeywordP5Test {
                         LengthPercentageAuto.auto(), LengthPercentageAuto.auto());
             });
 
-            assertEquals(80f, layout.size().height, EPSILON,
-                    "auto cross margins keep the measured content height");
+            assertEquals(100f, layout.size().height, EPSILON);
+            assertEquals(0f, layout.location().y, EPSILON);
         }
 
         @Test

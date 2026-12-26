@@ -19,58 +19,51 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 /**
- * Regression tests for the definite final-size (two-stage) layout of absolutely positioned
- * boxes (PA-05, upstream #1120's "measure, then lay out with the definite final size" contract).
+ * An absolutely positioned box whose height comes from its content has an indefinite height, so a
+ * percentage height inside it behaves as {@code auto} (CSS 2.1 10.5, upstream #1439).
  *
  * <p>Scenario: a 300x200 root contains an absolutely positioned block whose width is 100 and
- * whose height is {@code auto} (so it is sized by its content: the 100x100 first child). A second
- * child is {@code height: 50%}. The percentage must resolve against the container's
- * <em>final</em> height (100), so the child must be 50 tall at y = 100. Before PA-05 the
- * absolutely positioned child was laid out exactly once, while its own content size was still
- * indefinite, so the percentage child collapsed to 0 and the container's content size was wrong.
- *
- * <p>Both containing-block implementations are covered: a flex root (the
- * {@code FlexboxComputer} absolute path used by the frozen G0 scenario) and a block root (the
- * {@code BlockComputer} absolute path).
+ * whose height is {@code auto} (so it is sized by its content: the 100x100 first child). A second,
+ * empty child is {@code height: 50%}, which is 0 tall at y = 100 whatever the final height of the
+ * container is. With a definite container height the percentage resolves against it.
  */
 public class AbsoluteFinalSizeTest {
 
     private static final float EPSILON = 0.1f;
 
     @Test
-    @DisplayName("flex root: content-sized abspos container resolves height:50% against its final height")
+    @DisplayName("flex root: height:50% behaves as auto in a content-sized abspos container")
     void flexRootContentSizedAbsoluteContainer() {
         TaffyTree tree = new TaffyTree();
         Scenario scenario = buildScenario(tree, TaffyDisplay.FLEX);
 
         tree.computeLayout(scenario.root(), definiteSpace(300f, 200f));
 
-        assertDefiniteFinalSize(tree, scenario);
+        assertContentSized(tree, scenario);
     }
 
     @Test
-    @DisplayName("block root: content-sized abspos container resolves height:50% against its final height")
+    @DisplayName("block root: height:50% behaves as auto in a content-sized abspos container")
     void blockRootContentSizedAbsoluteContainer() {
         TaffyTree tree = new TaffyTree();
         Scenario scenario = buildScenario(tree, TaffyDisplay.BLOCK);
 
         tree.computeLayout(scenario.root(), definiteSpace(300f, 200f));
 
-        assertDefiniteFinalSize(tree, scenario);
+        assertContentSized(tree, scenario);
     }
 
     @Test
-    @DisplayName("relayout after a style change keeps the definite final size (cache regression)")
-    void relayoutAfterStyleChangeKeepsDefiniteFinalSize() {
+    @DisplayName("relayout after a style change follows the new content height")
+    void relayoutAfterStyleChangeFollowsContentHeight() {
         TaffyTree tree = new TaffyTree();
         Scenario scenario = buildScenario(tree, TaffyDisplay.FLEX);
 
         tree.computeLayout(scenario.root(), definiteSpace(300f, 200f));
-        assertDefiniteFinalSize(tree, scenario);
+        assertContentSized(tree, scenario);
 
         // Grow the in-flow sibling that determines the absolutely positioned container's
-        // content-derived height from 100 to 120. The percentage child must follow the new
-        // definite final size (60 at y = 120), not a cached indefinite-size result.
+        // content-derived height from 100 to 120.
         TaffyStyle tallerFixedStyle = fixedChildStyle(120f);
         tree.setStyle(scenario.fixedChild(), tallerFixedStyle);
 
@@ -81,34 +74,51 @@ public class AbsoluteFinalSizeTest {
         assertEquals(120f, height(tree, scenario.fixedChild()), EPSILON, "fixed child height after relayout");
         assertEquals(100f, width(tree, scenario.percentageChild()), EPSILON,
             "percentage child width after relayout");
-        assertEquals(60f, height(tree, scenario.percentageChild()), EPSILON,
+        assertEquals(0f, height(tree, scenario.percentageChild()), EPSILON,
             "percentage child height after relayout");
         assertEquals(120f, y(tree, scenario.percentageChild()), EPSILON,
             "percentage child top after relayout");
-        assertEquals(180f, contentHeight(tree, scenario.container()), EPSILON,
+        assertEquals(120f, contentHeight(tree, scenario.container()), EPSILON,
             "container content height after relayout");
 
         // A style change on a node deep inside the out-of-flow subtree must still dirty its
-        // ancestors: the cache entries of the definite-size pass must not be left empty, or
-        // TaffyTree.markDirty would stop propagating and the root would be reused from cache.
-        TaffyStyle smallerPercentageStyle = new TaffyStyle();
-        smallerPercentageStyle.display = TaffyDisplay.BLOCK;
-        smallerPercentageStyle.size = size(len(100f), TaffyDimension.percent(0.25f));
-        tree.setStyle(scenario.percentageChild(), smallerPercentageStyle);
+        // ancestors, or the root would be reused from cache.
+        tree.setStyle(scenario.percentageChild(), fixedChildStyle(30f));
 
         tree.computeLayout(scenario.root(), definiteSpace(300f, 200f));
 
+        assertEquals(150f, height(tree, scenario.container()), EPSILON,
+            "container height after a deep style change");
         assertEquals(30f, height(tree, scenario.percentageChild()), EPSILON,
-            "percentage child height after a deep style change");
+            "second child height after a deep style change");
         assertEquals(120f, y(tree, scenario.percentageChild()), EPSILON,
-            "percentage child top after a deep style change");
-        assertEquals(150f, contentHeight(tree, scenario.container()), EPSILON,
-            "container content height after a deep style change");
+            "second child top after a deep style change");
+    }
+
+    @Test
+    @DisplayName("height:50% resolves against a definite abspos container height, and against its inset-derived height")
+    void percentageResolvesAgainstDefiniteContainerHeight() {
+        for (boolean fromInsets : new boolean[] {false, true}) {
+            TaffyTree tree = new TaffyTree();
+            Scenario scenario = buildScenario(tree, TaffyDisplay.BLOCK);
+            TaffyStyle containerStyle = tree.getStyle(scenario.container()).copy();
+            if (fromInsets) {
+                containerStyle.inset = TaffyRect.ltrb(lpa(0f), lpa(0f), LengthPercentageAuto.AUTO, lpa(40f));
+            } else {
+                containerStyle.size = size(len(100f), len(160f));
+            }
+            tree.setStyle(scenario.container(), containerStyle);
+
+            tree.computeLayout(scenario.root(), definiteSpace(300f, 200f));
+
+            assertEquals(160f, height(tree, scenario.container()), EPSILON, "container height");
+            assertEquals(80f, height(tree, scenario.percentageChild()), EPSILON, "percentage child height");
+        }
     }
 
     // === Assertions ===
 
-    private static void assertDefiniteFinalSize(TaffyTree tree, Scenario scenario) {
+    private static void assertContentSized(TaffyTree tree, Scenario scenario) {
         // The absolutely positioned container is width 100 / height auto: its height is the
         // content height of the 100x100 child.
         assertEquals(100f, width(tree, scenario.container()), EPSILON, "abspos container width");
@@ -116,21 +126,18 @@ public class AbsoluteFinalSizeTest {
         assertEquals(0f, x(tree, scenario.container()), EPSILON, "abspos container x");
         assertEquals(0f, y(tree, scenario.container()), EPSILON, "abspos container y");
 
-        // The fixed 100x100 child must be unaffected by the definite-size pass.
         assertEquals(100f, width(tree, scenario.fixedChild()), EPSILON, "fixed child width");
         assertEquals(100f, height(tree, scenario.fixedChild()), EPSILON, "fixed child height");
         assertEquals(0f, y(tree, scenario.fixedChild()), EPSILON, "fixed child top");
 
-        // 50% of the container's definite final height (100) = 50, placed below the first child.
         assertEquals(100f, width(tree, scenario.percentageChild()), EPSILON, "percentage child width");
-        assertEquals(50f, height(tree, scenario.percentageChild()), EPSILON,
-            "percentage child height must resolve against the definite final height");
+        assertEquals(0f, height(tree, scenario.percentageChild()), EPSILON,
+            "percentage child height behaves as auto");
         assertEquals(100f, y(tree, scenario.percentageChild()), EPSILON, "percentage child top");
 
-        // The container's content size comes from the definite-size pass: 100x100 plus 100x50.
         assertEquals(100f, contentWidth(tree, scenario.container()), EPSILON,
             "abspos container content width");
-        assertEquals(150f, contentHeight(tree, scenario.container()), EPSILON,
+        assertEquals(100f, contentHeight(tree, scenario.container()), EPSILON,
             "abspos container content height");
     }
 

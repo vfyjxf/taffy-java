@@ -290,7 +290,7 @@ public class BlockItemP12Test {
     // === Floats ===
 
     @Test
-    @DisplayName("a floated box is placed with its non-auto margins and the next block avoids it")
+    @DisplayName("a floated box is placed with its non-auto margins and the next flow-root avoids it")
     void floatedBoxUsesNonAutoMargins() {
         TaffyTree tree = new TaffyTree();
 
@@ -301,6 +301,7 @@ public class BlockItemP12Test {
         margin(floatStyle, 10f);
 
         TaffyStyle flowStyle = sized(100f, 10f);
+        flowStyle.display = TaffyDisplay.FLOW_ROOT;
 
         NodeId floatNode = tree.newLeaf(floatStyle);
         NodeId flowNode = tree.newLeaf(flowStyle);
@@ -312,7 +313,7 @@ public class BlockItemP12Test {
         assertLocation(floatLayout, 10f, 10f, "floated box position");
 
         // The float's 50px border box plus its 20px of horizontal margins leaves a slot that
-        // starts at x = 70; the following in-flow block is placed at its top edge.
+        // starts at x = 70; the following flow-root is placed at its top edge.
         Layout flowLayout = tree.getLayout(flowNode);
         assertLocation(flowLayout, 70f, 0f, "in-flow block beside the float");
     }

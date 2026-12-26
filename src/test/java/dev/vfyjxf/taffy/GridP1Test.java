@@ -346,11 +346,9 @@ class GridP1Test {
 
         tree.computeLayout(root, TaffySize.maxContent());
 
-        // The column axis has no tracks at all: justify-content: center puts its single line at 200 / 2.
-        // Residual: this port always materialises one implicit row (maxSpan = 1 in computeRowCounts)
-        // which stretches to the 100px content box, so the block axis never reaches the empty-axis
-        // branch; auto-fit rows are not collapsed either (see the GR-14 report).
-        assertRect(tree.getLayout(child), 100.0f, 0.0f, 10.0f, 10.0f, "empty grid abspos child");
+        // Neither axis has tracks: justify-content: center puts the column line at 200 / 2 and
+        // align-content: end puts the row line at 100.
+        assertRect(tree.getLayout(child), 100.0f, 100.0f, 10.0f, 10.0f, "empty grid abspos child");
     }
 
     @Test

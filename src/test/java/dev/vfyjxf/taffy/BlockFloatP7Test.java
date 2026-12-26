@@ -28,8 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * assert the minimal integration delivered in this batch: left/right float placement, in-flow
  * block avoidance through content slots, {@code clear} on floats and in-flow boxes, BFC-root
  * (flow-root / scroll-container) height contribution with bottom padding, and the unchanged
- * no-float path. The float context is local to each block container in this batch; sharing a
- * context across an ancestral BFC is a documented TODO and is not asserted here.</p>
+ * no-float path.</p>
  */
 public class BlockFloatP7Test {
 
@@ -58,6 +57,13 @@ public class BlockFloatP7Test {
         return style;
     }
 
+    /** A box that establishes its own formatting context, so it avoids floats as a whole. */
+    private static TaffyStyle avoiding(float width, float height) {
+        TaffyStyle style = sized(width, height);
+        style.display = TaffyDisplay.FLOW_ROOT;
+        return style;
+    }
+
     private static TaffyStyle floated(TaffyFloat direction, float width, float height) {
         TaffyStyle style = sized(width, height);
         style.float_ = direction;
@@ -83,13 +89,13 @@ public class BlockFloatP7Test {
     // === Float placement and in-flow avoidance ===
 
     @Test
-    @DisplayName("a left float is placed at x=0 and a later block starts beside it")
+    @DisplayName("a left float is placed at x=0 and a later flow-root starts beside it")
     void leftFloatWrapsFollowingBlock() {
         TaffyTree tree = new TaffyTree();
 
         TaffyStyle rootStyle = sized(200f, Float.NaN);
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.LEFT, 50f, 20f));
-        NodeId child = tree.newLeaf(sized(Float.NaN, 20f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 20f));
         NodeId root = tree.newWithChildren(rootStyle, floatNode, child);
 
         tree.computeLayout(root, TaffySize.maxContent());
@@ -106,13 +112,13 @@ public class BlockFloatP7Test {
     }
 
     @Test
-    @DisplayName("a right float is placed at the BFC right edge and a later block starts at x=0")
+    @DisplayName("a right float is placed at the BFC right edge and a later flow-root ends beside it")
     void rightFloatWrapsFollowingBlock() {
         TaffyTree tree = new TaffyTree();
 
         TaffyStyle rootStyle = sized(200f, Float.NaN);
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.RIGHT, 50f, 20f));
-        NodeId child = tree.newLeaf(sized(Float.NaN, 20f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 20f));
         NodeId root = tree.newWithChildren(rootStyle, floatNode, child);
 
         tree.computeLayout(root, TaffySize.maxContent());
@@ -127,6 +133,24 @@ public class BlockFloatP7Test {
     }
 
     @Test
+    @DisplayName("a plain block after a float keeps its place, only its own content avoids the float")
+    void plainBlockGoesUnderFloat() {
+        TaffyTree tree = new TaffyTree();
+
+        NodeId floatNode = tree.newLeaf(floated(TaffyFloat.LEFT, 50f, 20f));
+        NodeId content = tree.newLeaf(avoiding(Float.NaN, 20f));
+        NodeId child = tree.newWithChildren(sized(Float.NaN, Float.NaN), content);
+        NodeId root = tree.newWithChildren(sized(200f, Float.NaN), floatNode, child);
+
+        tree.computeLayout(root, TaffySize.maxContent());
+
+        assertLocation(tree.getLayout(child), 0f, 0f, "child");
+        assertSize(tree.getLayout(child), 200f, 20f, "child");
+        assertLocation(tree.getLayout(content), 50f, 0f, "content");
+        assertSize(tree.getLayout(content), 150f, 20f, "content");
+    }
+
+    @Test
     @DisplayName("an auto-width float is shrink-to-fit sized")
     void autoWidthFloatIsShrinkToFit() {
         TaffyTree tree = new TaffyTree();
@@ -136,7 +160,7 @@ public class BlockFloatP7Test {
         floatStyle.size = new TaffySize<>(TaffyDimension.AUTO, TaffyDimension.AUTO);
         NodeId inner = tree.newLeaf(sized(30f, 10f));
         NodeId floatNode = tree.newWithChildren(floatStyle, inner);
-        NodeId child = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 10f));
 
         TaffyStyle rootStyle = sized(200f, Float.NaN);
         NodeId root = tree.newWithChildren(rootStyle, floatNode, child);
@@ -164,7 +188,7 @@ public class BlockFloatP7Test {
             LengthPercentageAuto.length(0f)
         );
         NodeId floatNode = tree.newLeaf(floatStyle);
-        NodeId child = tree.newLeaf(sized(Float.NaN, 20f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 20f));
 
         TaffyStyle rootStyle = sized(200f, Float.NaN);
         NodeId root = tree.newWithChildren(rootStyle, floatNode, child);
@@ -337,7 +361,7 @@ public class BlockFloatP7Test {
         TaffyStyle rootStyle = flowRoot();
         rootStyle.size = new TaffySize<>(TaffyDimension.length(200f), TaffyDimension.AUTO);
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.LEFT, 50f, 20f));
-        NodeId child = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 10f));
         NodeId root = tree.newWithChildren(rootStyle, floatNode, child);
 
         tree.computeLayout(root, TaffySize.maxContent());

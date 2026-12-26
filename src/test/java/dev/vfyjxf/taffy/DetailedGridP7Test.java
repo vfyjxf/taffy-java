@@ -360,15 +360,9 @@ class DetailedGridP7Test {
         assertEquals(7f, info.rows().emptyAxisLine(), EPSILON, "RTL row line (block axis)");
     }
 
-    /**
-     * This port's grid-size estimate always materialises at least one implicit track per axis
-     * (upstream starts its span estimate at 0, this port at 1). A plain empty axis therefore has
-     * one implicit track and normal alignment rather than an {@code emptyAxisLine}; only the
-     * all-collapsed auto-fit case reaches the single-line branch. Pinning that behaviour here
-     * keeps the difference explicit until the count-estimate residual is addressed.
-     */
+    /** A grid without items and templates has no tracks, only a single line in each axis. */
     @Test
-    void plainEmptyAxisMaterialisesOneImplicitTrack() {
+    void plainEmptyAxisHasNoTracks() {
         TaffyTree tree = new TaffyTree();
         TaffyStyle style = sizedGrid(100f, 50f);
         TaffyStyle hiddenStyle = leaf();
@@ -378,16 +372,12 @@ class DetailedGridP7Test {
         tree.computeLayout(root, TaffySize.maxContent());
 
         DetailedGridInfo info = infoOf(tree, root);
-        assertEquals(1, info.columns().trackCount());
-        assertEquals(1, info.rows().trackCount());
-        // With no items the auto column stays at 0; the single auto row absorbs the definite
-        // 50px content height (the same numbers the pre-GR-18 layout produced).
-        assertEquals(0f, info.columns().track(0).size(), EPSILON);
-        assertEquals(50f, info.rows().track(0).size(), EPSILON);
-        assertFalse(info.columns().hasSingleLine());
-        assertFalse(info.rows().hasSingleLine());
-        assertNull(info.columns().emptyAxisLine());
-        assertNull(info.rows().emptyAxisLine());
+        assertEquals(0, info.columns().trackCount());
+        assertEquals(0, info.rows().trackCount());
+        assertTrue(info.columns().hasSingleLine());
+        assertTrue(info.rows().hasSingleLine());
+        assertEquals(0f, info.columns().emptyAxisLine(), EPSILON);
+        assertEquals(0f, info.rows().emptyAxisLine(), EPSILON);
     }
 
     // ------------------------------------------------------------------

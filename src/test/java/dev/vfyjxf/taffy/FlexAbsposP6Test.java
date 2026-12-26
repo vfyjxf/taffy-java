@@ -166,8 +166,8 @@ public class FlexAbsposP6Test {
     }
 
     @Test
-    @DisplayName("FL-22: the cross-axis overflow is measured against the content box")
-    void safeEndUsesTheContentBoxAsAlignmentContainer() {
+    @DisplayName("FL-22: safe end falls back to the start of the containing block when it overflows")
+    void safeEndFallsBackToTheContainingBlockStart() {
         TaffyTree tree = new TaffyTree();
         NodeId overflowChild = absoluteChild(tree, 50f, 100f, AlignItems.SAFE_END);
         NodeId fittingChild = absoluteChild(tree, 50f, 50f, AlignItems.SAFE_END);
@@ -178,9 +178,11 @@ public class FlexAbsposP6Test {
 
         tree.computeLayout(root, TaffySize.maxContent());
 
-        // Content box = [10, 90] (80px) in both axes. 100px overflows the cross axis -> start at
-        // y = 10; 50px fits -> end at y = 40. The main axis is the default flex-start (x = 10).
-        assertLocation(tree, overflowChild, 10f, 10f, "safe end overflowing the content box");
+        // The static position rectangle is the content box, [10, 90] in both axes, so an end-aligned
+        // box ends at 90. It may extend over the padding up to the start of the containing block,
+        // y = 0: 100px does not fit there and starts at 0, 50px fits and starts at y = 40. The main
+        // axis is the default flex-start (x = 10).
+        assertLocation(tree, overflowChild, 10f, 0f, "safe end overflowing the containing block");
         assertLocation(tree, fittingChild, 10f, 40f, "safe end fitting the content box");
     }
 

@@ -227,8 +227,8 @@ public class FlexP1Test {
     }
 
     @Test
-    @DisplayName("FL-03: row clamping basis keeps max(flex-basis, width)")
-    void fl03_rowClampingBasisKeepsMaxWithPreferred() {
+    @DisplayName("FL-03: an inflexible row item contributes its flex-basis, not its width")
+    void fl03_inflexibleRowItemContributesItsFlexBasis() {
         TaffyTree tree = new TaffyTree();
 
         TaffyStyle rootStyle = flexBox();
@@ -242,7 +242,8 @@ public class FlexP1Test {
 
         tree.computeLayout(root, TaffySize.maxContent());
 
-        assertSize(tree.getLayout(root), 200f, 0f, "row container max-content size");
+        // The item cannot grow, so its contribution is capped by its flex base size (upstream #1459).
+        assertSize(tree.getLayout(root), 100f, 0f, "row container max-content size");
         assertEquals(100f, tree.getLayout(item).size().width, EPS, "row item keeps its flex-basis target");
     }
 

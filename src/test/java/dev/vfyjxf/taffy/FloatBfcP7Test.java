@@ -55,6 +55,13 @@ public class FloatBfcP7Test {
         return style;
     }
 
+    /** A box that establishes its own formatting context, so it avoids floats as a whole. */
+    private static TaffyStyle avoiding(float width, float height) {
+        TaffyStyle style = sized(width, height);
+        style.display = TaffyDisplay.FLOW_ROOT;
+        return style;
+    }
+
     private static TaffyStyle floated(TaffyFloat direction, float width, float height) {
         TaffyStyle style = sized(width, height);
         style.float_ = direction;
@@ -85,7 +92,7 @@ public class FloatBfcP7Test {
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.LEFT, 50f, 20f));
         TaffyStyle nestedStyle = sized(Float.NaN, Float.NaN);
         NodeId nested = tree.newWithChildren(nestedStyle, floatNode);
-        NodeId beside = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId beside = tree.newLeaf(avoiding(Float.NaN, 10f));
         NodeId cleared = tree.newLeaf(cleared(Clear.LEFT, 10f));
 
         TaffyStyle rootStyle = flowRoot();
@@ -139,7 +146,7 @@ public class FloatBfcP7Test {
         TaffyTree tree = new TaffyTree();
 
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.RIGHT, 50f, 20f));
-        NodeId child = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 10f));
 
         TaffyStyle rootStyle = sized(200f, Float.NaN);
         rootStyle.direction = TaffyDirection.RTL;
@@ -167,7 +174,7 @@ public class FloatBfcP7Test {
             LengthPercentageAuto.AUTO
         );
         NodeId floatNode = tree.newLeaf(floatStyle);
-        NodeId child = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 10f));
 
         TaffyStyle rootStyle = sized(200f, Float.NaN);
         NodeId root = tree.newWithChildren(rootStyle, floatNode, child);
@@ -186,7 +193,7 @@ public class FloatBfcP7Test {
         TaffyTree tree = new TaffyTree();
 
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.LEFT, 50f, 20f));
-        TaffyStyle childStyle = sized(Float.NaN, 10f);
+        TaffyStyle childStyle = avoiding(Float.NaN, 10f);
         childStyle.margin = TaffyRect.ltrb(
             LengthPercentageAuto.length(10f),
             LengthPercentageAuto.ZERO,

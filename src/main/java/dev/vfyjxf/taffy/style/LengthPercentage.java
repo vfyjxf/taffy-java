@@ -138,10 +138,11 @@ public final class LengthPercentage {
     }
 
     /**
-     * Resolve this length or return zero if unresolvable
+     * Resolve this length, with an unknown (NaN) context taken as zero: a percentage is then zero,
+     * and a calc expression keeps its absolute part.
      */
     public float resolveOrZero(float context) {
-        float resolved = maybeResolve(context);
+        float resolved = maybeResolve(Float.isNaN(context) ? 0f : context);
         return Float.isNaN(resolved) ? 0f : resolved;
     }
 

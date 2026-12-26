@@ -18,20 +18,9 @@ public final class RoundLayout {
     private RoundLayout() {
     }
     
-    /**
-     * Round to nearest integer, with ties rounding away from zero (matches Rust's f32::round()).
-     * This differs from Java's Math.round() which rounds ties towards positive infinity.
-     * Example: round(-148.5) returns -149 (Rust) vs -148 (Java Math.round)
-     */
+    /** Rounds to the nearest integer. Ties round up, so that a box keeps its size on both sides of the origin. */
     private static float round(float value) {
-        // Math.rint rounds to nearest even for ties, we need round away from zero
-        // For positive: 0.5 -> 1 (same as Math.round)
-        // For negative: -0.5 -> -1 (different from Math.round which gives 0)
-        if (value >= 0) {
-            return (float) Math.floor(value + 0.5);
-        } else {
-            return (float) Math.ceil(value - 0.5);
-        }
+        return (float) Math.floor(value + 0.5);
     }
 
     /**
@@ -118,8 +107,7 @@ public final class RoundLayout {
      *
      * <p>The rectangle is carried through rounding instead of being reset: a rebuilt {@link Layout}
      * that used the compatibility constructor would silently drop the overflow computed by the leaf
-     * path (SO-01). {@link ScrollableOverflow#round()} rounds ties away from zero like the rest of
-     * this class and preserves the sign of {@code -0.0} edges.</p>
+     * path (SO-01).</p>
      */
     private static ScrollableOverflow roundOverflow(ScrollableOverflow overflow) {
         return overflow == null ? ScrollableOverflow.ZERO : overflow.round();
@@ -137,13 +125,4 @@ public final class RoundLayout {
         );
     }
 
-    /**
-     * Rounds a Line's values using our round() that matches Rust's behavior.
-     */
-    private static FloatLine roundLine(FloatLine line) {
-        return new FloatLine(
-            !Float.isNaN(line.start) ? round(line.start) : 0f,
-            !Float.isNaN(line.end) ? round(line.end) : 0f
-        );
-    }
 }

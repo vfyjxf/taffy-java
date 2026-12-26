@@ -14,7 +14,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -348,9 +347,8 @@ public class LayoutCacheSemanticsTest {
     }
 
     private static int keyHashOf(LayoutInput input) throws Exception {
-        Method method = LayoutCache.class.getDeclaredMethod(
-            "keyHash", FloatSize.class, TaffySize.class, FloatSize.class);
-        method.setAccessible(true);
-        return (int) method.invoke(null, input.knownDimensions(), input.availableSpace(), input.parentSize());
+        LayoutCache cache = new LayoutCache();
+        cache.store(input, output(10f, 10f));
+        return (int) getField(measureEntries(cache)[0], "keyHash");
     }
 }

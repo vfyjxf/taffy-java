@@ -276,7 +276,7 @@ class RecordSchemaTest {
     }
 
     @Test
-    @DisplayName("ScrollableOverflow.round rounds away from zero and preserves -0.0")
+    @DisplayName("ScrollableOverflow.round rounds ties up and preserves -0.0")
     void scrollableOverflowRoundPreservesNegativeZero() {
         ScrollableOverflow overflow = new ScrollableOverflow(
             new FloatRect(-0.0f, 1.5f, -2.5f, 2.4f), false, true
@@ -285,7 +285,7 @@ class RecordSchemaTest {
         assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(overflow.left()),
             "rounding -0.0 must not turn it into +0.0");
         assertEquals(2f, overflow.right(), 0f);
-        assertEquals(-3f, overflow.top(), 0f);
+        assertEquals(-2f, overflow.top(), 0f);
         assertEquals(2f, overflow.bottom(), 0f);
         assertFalse(overflow.reversedX());
         assertTrue(overflow.reversedY());

@@ -476,7 +476,8 @@ public class LeafMarginP8Test {
 
         layout(tree, root);
 
-        assertSize(tree.getLayout(root), 180f, 60f, "grid root with 10px margins");
+        // One 100px column, and a grid root without a size is as wide as its columns.
+        assertSize(tree.getLayout(root), 100f, 60f, "grid root with 10px margins");
         assertLocation(tree.getLayout(root), 10f, 10f, "root margin box position");
     }
 

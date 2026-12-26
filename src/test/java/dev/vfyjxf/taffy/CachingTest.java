@@ -31,6 +31,7 @@ public class CachingTest {
         AtomicInteger measureCount = new AtomicInteger(0);
         
         MeasureFunc countingMeasure = (knownDimensions, availableSpace) -> {
+            measureCount.incrementAndGet();
             float w = !Float.isNaN(knownDimensions.width) ? knownDimensions.width : 50.0f;
             float h = !Float.isNaN(knownDimensions.height) ? knownDimensions.height : 50.0f;
             return new FloatSize(w, h);
@@ -63,6 +64,7 @@ public class CachingTest {
         AtomicInteger measureCount = new AtomicInteger(0);
         
         MeasureFunc countingMeasure = (knownDimensions, availableSpace) -> {
+            measureCount.incrementAndGet();
             float w = !Float.isNaN(knownDimensions.width) ? knownDimensions.width : 50.0f;
             float h = !Float.isNaN(knownDimensions.height) ? knownDimensions.height : 50.0f;
             return new FloatSize(w, h);

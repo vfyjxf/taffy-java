@@ -18,13 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * P7 FT-01 architecture-residual tests: initial formatting-context root containment, floats that
- * are themselves BFC roots, and the nested-width residual.
+ * are themselves BFC roots, and floats in nested blocks.
  *
  * <p>The root is identified by {@code getParent(node) == null} and only affects auto-height
- * containment; nested ordinary blocks keep ignoring floats. A float is marked through
- * {@code BlockContext.rootAsFloat}, so floats inside a float are contained by the outer float's
- * height. Nested blocks still share the root BFC width (upstream TODO); the residual test pins
- * that behavior.</p>
+ * containment; nested ordinary blocks keep ignoring floats. Floats inside a float are contained by
+ * the outer float's height, and floats in a nested block are placed inside its content edges.</p>
  */
 public class FloatArchP7Test {
 
@@ -155,10 +153,10 @@ public class FloatArchP7Test {
         assertSize(tree.getLayout(root), 200f, 20f, "root");
     }
 
-    // === Nested-width residual ===
+    // === Nested width ===
 
     @Test
-    @DisplayName("nested block floats use the nested content edge, not the raw BFC width (residual)")
+    @DisplayName("nested block floats use the nested content edge, not the raw BFC width")
     void nestedBlockFloatUsesNestedContentEdge() {
         TaffyTree tree = new TaffyTree();
 

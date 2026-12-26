@@ -102,13 +102,13 @@ public class FloatPlacementP7Test {
             leftContext, 50.0f, 20.0f, 0.0f, 10.0f, 20.0f, FloatContext.Direction.LEFT, Clear.NONE);
         assertEquals(10.0f, left.x(), EPSILON);
         assertEquals(60.0f, leftContext.regionAt(10.0f).leftInset(), EPSILON);
-        assertEquals(20.0f, leftContext.regionAt(10.0f).rightInset(), EPSILON);
+        assertEquals(0.0f, leftContext.regionAt(10.0f).rightInset(), EPSILON, "no right float");
 
         FloatContext rightContext = context(200.0f);
         FloatContext.FloatPlacement right = place(
             rightContext, 50.0f, 20.0f, 0.0f, 10.0f, 20.0f, FloatContext.Direction.RIGHT, Clear.NONE);
         assertEquals(130.0f, right.x(), EPSILON);
-        assertEquals(10.0f, rightContext.regionAt(10.0f).leftInset(), EPSILON);
+        assertEquals(0.0f, rightContext.regionAt(10.0f).leftInset(), EPSILON, "no left float");
         assertEquals(70.0f, rightContext.regionAt(10.0f).rightInset(), EPSILON);
     }
 
@@ -250,7 +250,7 @@ public class FloatPlacementP7Test {
     }
 
     @Test
-    @DisplayName("a zero-width float is recorded and constrains later floats")
+    @DisplayName("a zero-width float is recorded but takes no space from later floats")
     void zeroWidthFloatRecorded() {
         FloatContext context = context(200.0f);
 
@@ -399,7 +399,7 @@ public class FloatPlacementP7Test {
     }
 
     @Test
-    @DisplayName("a negative leading margin does not move past a leading float")
+    @DisplayName("a negative margin widens the box only without a float on either side")
     void bfcSlotNegativeLeadingMarginStopsAtFloat() {
         FloatContext floating = context(200.0f);
         place(floating, 50.0f, 40.0f, 0.0f, FloatContext.Direction.LEFT, Clear.NONE);
@@ -409,8 +409,12 @@ public class FloatPlacementP7Test {
         FloatContext free = context(200.0f);
         place(free, 50.0f, 40.0f, 0.0f, FloatContext.Direction.RIGHT, Clear.NONE);
         BfcSlot noLeadingFloat = findSlot(free, 0.0f, 0.0f, -30.0f, 0.0f, TaffyDirection.LTR);
-        assertEquals(-30.0f, noLeadingFloat.x(), EPSILON);
-        assertEquals(180.0f, noLeadingFloat.borderWidth(), EPSILON);
+        assertEquals(0.0f, noLeadingFloat.x(), EPSILON);
+        assertEquals(150.0f, noLeadingFloat.borderWidth(), EPSILON);
+
+        BfcSlot noFloat = findSlot(context(200.0f), 0.0f, 0.0f, -30.0f, 0.0f, TaffyDirection.LTR);
+        assertEquals(-30.0f, noFloat.x(), EPSILON);
+        assertEquals(230.0f, noFloat.borderWidth(), EPSILON);
     }
 
     @Test
@@ -425,8 +429,8 @@ public class FloatPlacementP7Test {
         FloatContext negative = context(200.0f);
         place(negative, 50.0f, 40.0f, 0.0f, FloatContext.Direction.LEFT, Clear.NONE);
         BfcSlot negativeSlot = findSlot(negative, 0.0f, 0.0f, 0.0f, -30.0f, TaffyDirection.LTR);
-        assertEquals(180.0f, negativeSlot.borderWidth(), EPSILON);
-        assertEquals(180.0f, negativeSlot.stretchWidth(), EPSILON);
+        assertEquals(150.0f, negativeSlot.borderWidth(), EPSILON);
+        assertEquals(150.0f, negativeSlot.stretchWidth(), EPSILON);
     }
 
     @Test
@@ -496,7 +500,7 @@ public class FloatPlacementP7Test {
     }
 
     @Test
-    @DisplayName("a zero-width float edge stops a negative leading margin")
+    @DisplayName("a zero-width float takes no space, so it does not stop a negative margin")
     void bfcSlotZeroWidthFloatEdge() {
         FloatContext context = context(200.0f);
         place(context, 0.0f, 20.0f, 0.0f, FloatContext.Direction.LEFT, Clear.NONE);
@@ -504,8 +508,8 @@ public class FloatPlacementP7Test {
         BfcSlot slot = findSlot(context, 0.0f, 0.0f, -10.0f, 0.0f, TaffyDirection.LTR);
 
         assertEquals(1, slot.segmentId());
-        assertEquals(0.0f, slot.x(), EPSILON);
-        assertEquals(200.0f, slot.borderWidth(), EPSILON);
+        assertEquals(-10.0f, slot.x(), EPSILON);
+        assertEquals(210.0f, slot.borderWidth(), EPSILON);
     }
 
     @Test
@@ -556,7 +560,7 @@ public class FloatPlacementP7Test {
         assertEquals(0.0f, placement.y(), EPSILON); // absolute 30 - y offset 30
         assertTrue(child.hasFloats());
         assertEquals(65.0f, floatContext.regionAt(35.0f).leftInset(), EPSILON);
-        assertEquals(25.0f, floatContext.regionAt(35.0f).rightInset(), EPSILON);
+        assertEquals(0.0f, floatContext.regionAt(35.0f).rightInset(), EPSILON, "no right float");
         assertEquals(20.0f, child.clearedThreshold(Clear.LEFT), EPSILON);
         assertEquals(20.0f, child.floatedContentHeightContribution(), EPSILON);
         assertEquals(30.0f, child.floatedContentHeightIncludingBottomInset(10.0f), EPSILON);
@@ -607,7 +611,7 @@ public class FloatPlacementP7Test {
         FloatContext.ContentSlot content = sibling.findContentSlot(30.0f, Clear.NONE);
         assertEquals(30.0f, content.y(), EPSILON);
         assertEquals(65.0f, content.x(), EPSILON);
-        assertEquals(110.0f, content.width(), EPSILON);
+        assertEquals(135.0f, content.width(), EPSILON);
 
         BfcSlot bfc = sibling.findBfcSlot(
             30.0f, 0.0f, 0.0f, 0.0f, TaffyDirection.LTR, Clear.NONE);

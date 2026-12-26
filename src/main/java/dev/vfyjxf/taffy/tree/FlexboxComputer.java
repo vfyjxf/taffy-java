@@ -241,11 +241,11 @@ public class FlexboxComputer {
      * <p><b>Key.</b> The entry is an exact match of:</p>
      * <ul>
      *   <li>the {@link LayoutInput} fields the algorithm reads: {@link SizingMode}, the known
-     *       dimensions, the parent size (percentage basis) and the available space. As in
-     *       {@link LayoutCache}, an axis with a known dimension ignores the available space in
-     *       that axis ({@code axisKey}). Only {@link RunMode#PERFORM_LAYOUT} results are cached, so
-     *       the run mode is not stored; {@code RequestedAxis} is always {@link RequestedAxis#BOTH}
-     *       in this port. The vertical-margin-collapse hint is included for completeness even
+     *       dimensions and whether they are definite, the parent size (percentage basis) and the
+     *       available space. As in {@link LayoutCache}, an axis with a known dimension ignores the
+     *       available space in that axis. Only {@link RunMode#PERFORM_LAYOUT} results are cached,
+     *       which are always asked for in both axes, so neither the run mode nor the
+     *       {@link RequestedAxis} is stored. The vertical-margin-collapse hint is included for completeness even
      *       though the flex algorithm hands children a non-collapsible line.</li>
      *   <li>the container's {@code contentVersion} and {@code childrenVersion};</li>
      *   <li>the container's resolved direction (inherited, so not part of {@code LayoutInput});</li>
@@ -301,7 +301,7 @@ public class FlexboxComputer {
         private long knownWidthBits;
         private long knownHeightBits;
 
-        /** Per-axis packed available-space keys, see {@link #axisKey}. */
+        /** Per-axis packed keys, see {@link LayoutCache#axisKey}. */
         private long availableWidthKey;
         private long availableHeightKey;
 
@@ -343,8 +343,10 @@ public class FlexboxComputer {
             FloatSize known = inputs.knownDimensions();
             if (knownWidthBits != Float.floatToIntBits(known.width)
                 || knownHeightBits != Float.floatToIntBits(known.height)
-                || availableWidthKey != axisKey(known.width, inputs.availableSpace().width)
-                || availableHeightKey != axisKey(known.height, inputs.availableSpace().height)) {
+                || availableWidthKey != LayoutCache.axisKey(
+                    known.width, inputs.widthIsDefinite(), inputs.availableSpace().width)
+                || availableHeightKey != LayoutCache.axisKey(
+                    known.height, inputs.heightIsDefinite(), inputs.availableSpace().height)) {
                 return false;
             }
             FloatSize parent = inputs.parentSize();
@@ -387,8 +389,10 @@ public class FlexboxComputer {
             FloatSize known = inputs.knownDimensions();
             this.knownWidthBits = Float.floatToIntBits(known.width);
             this.knownHeightBits = Float.floatToIntBits(known.height);
-            this.availableWidthKey = axisKey(known.width, inputs.availableSpace().width);
-            this.availableHeightKey = axisKey(known.height, inputs.availableSpace().height);
+            this.availableWidthKey = LayoutCache.axisKey(
+                known.width, inputs.widthIsDefinite(), inputs.availableSpace().width);
+            this.availableHeightKey = LayoutCache.axisKey(
+                known.height, inputs.heightIsDefinite(), inputs.availableSpace().height);
             FloatSize parent = inputs.parentSize();
             this.parentWidthBits = Float.floatToIntBits(parent.width);
             this.parentHeightBits = Float.floatToIntBits(parent.height);
@@ -410,22 +414,6 @@ public class FlexboxComputer {
             }
         }
 
-        /** Packs one axis of the key exactly like {@link LayoutCache} does (known axis wins). */
-        private static long axisKey(float knownDimension, AvailableSpace availableSpace) {
-            if (!Float.isNaN(knownDimension)) {
-                return KNOWN_AXIS_BIT | (Float.floatToIntBits(knownDimension) & 0xFFFFFFFFL);
-            }
-            if (availableSpace == null) {
-                return AVAILABLE_SPACE_NULL;
-            }
-            return switch (availableSpace.getType()) {
-                case DEFINITE -> AVAILABLE_SPACE_DEFINITE
-                    | (Float.floatToIntBits(availableSpace.getValue()) & 0xFFFFFFFFL);
-                case MIN_CONTENT -> AVAILABLE_SPACE_MIN_CONTENT;
-                case MAX_CONTENT -> AVAILABLE_SPACE_MAX_CONTENT;
-            };
-        }
-
         private static int collapseFlags(TaffyLine<Boolean> line) {
             if (line == null) {
                 return 0;
@@ -439,12 +427,6 @@ public class FlexboxComputer {
             }
             return flags;
         }
-
-        private static final long KNOWN_AXIS_BIT = 1L << 63;
-        private static final long AVAILABLE_SPACE_DEFINITE = 0b00L << 61;
-        private static final long AVAILABLE_SPACE_MIN_CONTENT = 0b01L << 61;
-        private static final long AVAILABLE_SPACE_MAX_CONTENT = 0b10L << 61;
-        private static final long AVAILABLE_SPACE_NULL = 0b11L << 61;
     }
 
     /**
@@ -483,6 +465,7 @@ public class FlexboxComputer {
             item.targetSize = ownedZero(item.targetSize);
             item.outerTargetSize = ownedZero(item.outerTargetSize);
             item.flexBasis = 0f;
+            item.flexBasisIsDefinite = false;
             item.innerFlexBasis = 0f;
             item.resolvedMinimumMainSize = 0f;
             item.violation = 0f;
@@ -631,6 +614,11 @@ public class FlexboxComputer {
         /** The child's effective flex-basis, which is re-read by the flex-base-size stage. */
         TaffyDimension flexBasisDim;
         float flexBasis;
+        /**
+         * Whether the used flex basis is definite. An item with a definite flex basis has a
+         * definite post-flexing main size even in a container whose main size is indefinite.
+         */
+        boolean flexBasisIsDefinite;
         float innerFlexBasis;
         float violation;
         boolean frozen;
@@ -703,6 +691,47 @@ public class FlexboxComputer {
         boolean crossStartAuto = isRow ? item.marginIsAuto.top : item.marginIsAuto.left;
         boolean crossEndAuto = isRow ? item.marginIsAuto.bottom : item.marginIsAuto.right;
         return item.alignSelf == AlignSelf.BASELINE && !crossStartAuto && !crossEndAuto;
+    }
+
+    /**
+     * Returns whether the item's used cross size is the cross size of its flex line: its cross size
+     * is {@code stretch} (regardless of the alignment style), or {@code auto} with
+     * {@code align-self: stretch}, and neither of its cross-axis margins is {@code auto}.
+     */
+    private static boolean isStretched(FlexItem item, boolean isRow) {
+        boolean crossStartAuto = isRow ? item.marginIsAuto.top : item.marginIsAuto.left;
+        boolean crossEndAuto = isRow ? item.marginIsAuto.bottom : item.marginIsAuto.right;
+        if (crossStartAuto || crossEndAuto) {
+            return false;
+        }
+        TaffyDimension crossSizeStyle = item.crossSizeDim;
+        if (crossSizeStyle != null && crossSizeStyle.isStretch()) {
+            return true;
+        }
+        return item.alignSelf == AlignSelf.STRETCH && isNaN(isRow ? item.size.height : item.size.width);
+    }
+
+    /**
+     * Returns whether each of an item's known dimensions is definite when the item is laid out
+     * (upstream #1437).
+     *
+     * <p>A width always is: it is resolved before the item's contents are laid out. A height is
+     * definite in a row if the item is stretched to its line or has a definite height of its own,
+     * and in a column if the container has a definite main size or the item has a definite flex
+     * basis. Otherwise it came from the item's own content.
+     * See <a href="https://www.w3.org/TR/css-flexbox-1/#definite-sizes">definite sizes</a>.</p>
+     */
+    private static TaffySize<Boolean> knownDimensionDefiniteness(
+        FlexItem item, boolean isRow, boolean hasDefiniteMainSize) {
+
+        boolean heightIsDefinite = isRow
+                                   ? isStretched(item, true) || !isNaN(item.size.height)
+                                   : hasDefiniteMainSize || item.flexBasisIsDefinite;
+        return heightIsDefinite ? LayoutInput.DEFINITE : LayoutInput.INDEFINITE_HEIGHT;
+    }
+
+    private static float clampKnownCrossSize(float size, float min, float max, float paddingBorder) {
+        return Math.max(TaffyMath.clamp(size, min, max), paddingBorder);
     }
 
     /**
@@ -781,11 +810,25 @@ public class FlexboxComputer {
             }
         }
 
-        // Short-circuit if size is known
+        // Short-circuit if size is known. The cross size is clamped exactly like the full layout
+        // clamps it, so that measuring and laying out agree (upstream #1446).
         if (runMode == RunMode.COMPUTE_SIZE &&
             !isNaN(styledBasedKnownDimensions.width) &&
             !isNaN(styledBasedKnownDimensions.height)) {
-            return LayoutOutput.fromOuterSize(styledBasedKnownDimensions);
+            return LayoutOutput.fromOuterSize(isRow
+                ? new FloatSize(styledBasedKnownDimensions.width, clampKnownCrossSize(
+                    styledBasedKnownDimensions.height, minSize.height, maxSize.height, paddingBorderSize.height))
+                : new FloatSize(clampKnownCrossSize(
+                    styledBasedKnownDimensions.width, minSize.width, maxSize.width, paddingBorderSize.width),
+                    styledBasedKnownDimensions.height));
+        }
+        if (runMode == RunMode.COMPUTE_SIZE && inputs.axis() == RequestedAxis.HORIZONTAL
+            && !isNaN(styledBasedKnownDimensions.width) && !(isRow ? mainIsArDerived : crossIsArDerived)) {
+            float width = isRow
+                          ? styledBasedKnownDimensions.width
+                          : clampKnownCrossSize(
+                              styledBasedKnownDimensions.width, minSize.width, maxSize.width, paddingBorderSize.width);
+            return LayoutOutput.fromOuterSize(new FloatSize(width, 0f));
         }
 
         // Compute scrollbar gutter
@@ -817,12 +860,11 @@ public class FlexboxComputer {
             border.bottom + scrollbarGutter.height
         );
 
-        // Content box inset - includes padding, border, and scrollbar gutter
         FloatRect contentBoxInset = new FloatRect(
-            padding.left + border.left,
-            padding.right + border.right + scrollbarGutter.width, // scrollbar on right
-            padding.top + border.top,
-            padding.bottom + border.bottom + scrollbarGutter.height // scrollbar on bottom
+            padding.left + paddingBoxInset.left,
+            padding.right + paddingBoxInset.right,
+            padding.top + paddingBoxInset.top,
+            padding.bottom + paddingBoxInset.bottom
         );
         FloatSize nodeInnerSize = new FloatSize(
             TaffyMath.maybeSub(styledBasedKnownDimensions.width, contentBoxInset.left + contentBoxInset.right),
@@ -863,30 +905,37 @@ public class FlexboxComputer {
         // Determine available space for flex items (transforms outer available space to inner available space)
         TaffySize<AvailableSpace> innerAvailableSpace = determineAvailableSpace(styledBasedKnownDimensions, availableSpace, contentBoxInset);
 
+        // A known size that the parent measured from this container's content is not a percentage
+        // basis for the items (upstream #1003/#1440).
+        boolean knownMainIsDefinite = isRow ? inputs.widthIsDefinite() : inputs.heightIsDefinite();
+        boolean knownCrossIsDefinite = isRow ? inputs.heightIsDefinite() : inputs.widthIsDefinite();
+        boolean hasDefiniteMainSize = knownMainIsDefinite
+                                      && !isNaN(isRow ? nodeInnerSize.width : nodeInnerSize.height);
+        boolean hasDefiniteCrossSize = knownCrossIsDefinite
+                                       && !isNaN(isRow ? nodeInnerSize.height : nodeInnerSize.width);
+        FloatSize percentageBasis = inputs.widthIsDefinite() && inputs.heightIsDefinite()
+                                    ? nodeInnerSize
+                                    : new FloatSize(
+                                        inputs.widthIsDefinite() ? nodeInnerSize.width : NaN,
+                                        inputs.heightIsDefinite() ? nodeInnerSize.height : NaN);
+
         // Generate flex items
-        List<FlexItem> items = generateFlexItems(node, style, nodeInnerSize, flexDirection, direction);
+        List<FlexItem> items = generateFlexItems(node, style, percentageBasis, flexDirection, direction);
 
         // If no flow items, we still need to layout absolute children
         if (items.isEmpty()) {
-            FloatSize containerSize = !isNaN(styledBasedKnownDimensions.width) && !isNaN(styledBasedKnownDimensions.height)
-                                      ? styledBasedKnownDimensions
-                                      : paddingBorderSize;
+            FloatSize containerSize = calculateContainerSize(
+                List.of(), styledBasedKnownDimensions, paddingBorderSize,
+                contentBoxInset, gap, minSize, maxSize, flexDirection, NaN,
+                crossIsArDerived, mainIsArDerived);
 
             if (runMode == RunMode.COMPUTE_SIZE) {
                 return LayoutOutput.fromOuterSize(containerSize);
             }
 
             FloatSize clientSize = computeClientSize(containerSize, border, scrollbarGutter);
-            ScrollableOverflowUtil.Container overflowContainer = new ScrollableOverflowUtil.Container(
-                isScrollContainer, clientSize, reversedX, reversedY, padding);
-
-            // Still need to layout absolute children even if no flow children.
-            // FL-23 (#1072): the default justify-content behaves as flex-start (upstream resolves
-            // `normal` to FLEX_START for flex containers), not writing-mode-relative start.
-            JustifyContent jc = style.justifyContent != AlignContent.AUTO ? style.getJustifyContent() : JustifyContent.FLEX_START;
             FloatRect absoluteOverflow = layoutAbsoluteChildren(
-                node, containerSize, contentBoxInset, flexDirection, style.getAlignItems(), jc,
-                isWrapReverse, isRtl, border, scrollbarGutter, paddingBoxInset, overflowContainer);
+                node, style, containerSize, contentBoxInset, paddingBoxInset, isWrapReverse, direction);
 
             // Layout hidden children (display: none)
             for (int order = 0; order < children.size(); order++) {
@@ -906,22 +955,8 @@ public class FlexboxComputer {
 
             FloatSize contentSize = computeContentSizeFromChildren(node, border);
 
-            // P4/SO-01/SO-02: a container with no children at all follows upstream's
-            // `compute_empty_container_layout` (only RTL reaches the client width). This branch is
-            // normally unreachable because LayoutComputer routes child_count == 0 to the leaf path,
-            // but it keeps the empty-container semantics if that routing changes. A container whose
-            // children are all out of flow or hidden still runs the regular final-layout unions
-            // (RTL client width, scroll-container end padding) and unions the absolute children's
-            // contributions on top.
-            FloatRect accumulated;
-            if (children.isEmpty()) {
-                accumulated = isRtl
-                              ? new FloatRect(0f, Math.max(0f, clientSize.width), 0f, 0f)
-                              : FloatRect.zero();
-            } else {
-                accumulated = addContainerOverflow(absoluteOverflow, containerSize, padding, border,
-                    scrollbarGutter, isRtl, isScrollContainer);
-            }
+            FloatRect accumulated = addContainerOverflow(absoluteOverflow, containerSize, padding, border,
+                scrollbarGutter, isRtl, isScrollContainer);
             ScrollableOverflow scrollableOverflow = ScrollableOverflowUtil.finalizeScrollableOverflow(
                 accumulated, clientSize, reversedX, reversedY, isScrollContainer);
             FloatPoint noBaseline = new FloatPoint(NaN, NaN);
@@ -939,14 +974,15 @@ public class FlexboxComputer {
 
         // Determine flex base size and hypothetical main size
         float crossGap = isRow ? gap.height : gap.width;
-        determineFlexBaseSize(items, nodeInnerSize, innerAvailableSpace, flexDirection, lineCount, crossGap);
+        determineFlexBaseSize(items, nodeInnerSize, innerAvailableSpace, flexDirection, lineCount, crossGap,
+            knownMainIsDefinite, !isWrap && hasDefiniteCrossSize);
 
         // Collect items into flex lines (use innerAvailableSpace for wrapping, matching Rust)
         float innerMainSize = isRow ? nodeInnerSize.width : nodeInnerSize.height;
         float mainGap = isRow ? gap.width : gap.height;
         List<FlexLine> flexLines = collectIntoFlexLines(
             items, innerAvailableSpace, mainGap, isWrap, isBalance, lineCount, flexDirection,
-            minSize, maxSize, innerMainSize);
+            minSize, maxSize, knownMainIsDefinite, hasDefiniteMainSize);
 
         // Determine container main size if not already known (needed for flex grow/shrink)
         if (isNaN(innerMainSize)) {
@@ -983,6 +1019,14 @@ public class FlexboxComputer {
             } else {
                 gap = new FloatSize(gap.width, mainGap);
             }
+
+            // Nothing below changes the main size, and it would measure the cross size of every item.
+            if (runMode == RunMode.COMPUTE_SIZE
+                && inputs.axis() == (isRow ? RequestedAxis.HORIZONTAL : RequestedAxis.VERTICAL)) {
+                return LayoutOutput.fromOuterSize(isRow
+                    ? new FloatSize(innerMainSize + contentBoxInset.left + contentBoxInset.right, 0f)
+                    : new FloatSize(0f, innerMainSize + contentBoxInset.top + contentBoxInset.bottom));
+            }
         }
 
         // Resolve flexible lengths
@@ -993,18 +1037,23 @@ public class FlexboxComputer {
 
         // 9.4. Cross Size Determination
         // 7. Determine the hypothetical cross size of each item
+        boolean lineCrossSizeIsKnown = !isWrap && !crossIsArDerived
+                                       && !isNaN(isRow ? nodeInnerSize.height : nodeInnerSize.width);
         for (int lineIdx = 0, lineTotal = flexLines.size(); lineIdx < lineTotal; lineIdx++) {
             FlexLine line = flexLines.get(lineIdx);
             determineHypotheticalCrossSize(
-                line, flexDirection, innerMainSize, nodeInnerSize, innerAvailableSpace, isWrap, lineCount, crossGap);
+                line, flexDirection, innerMainSize, nodeInnerSize, innerAvailableSpace, isWrap, lineCount, crossGap,
+                lineCrossSizeIsKnown, hasDefiniteMainSize);
         }
 
         // Calculate children baselines (for baseline alignment support)
         // This needs to be before calculateCrossSize since baseline affects line cross size
-        calculateChildrenBaselines(flexLines, nodeInnerSize, innerAvailableSpace, flexDirection);
+        calculateChildrenBaselines(
+            flexLines, nodeInnerSize, innerAvailableSpace, flexDirection, hasDefiniteMainSize);
 
         // Calculate cross size
-        calculateCrossSize(flexLines, nodeInnerSize, innerAvailableSpace, flexDirection, style, minSize, maxSize, contentBoxInset, crossIsArDerived);
+        calculateCrossSize(flexLines, nodeInnerSize, flexDirection, isWrap, minSize, maxSize,
+            contentBoxInset, crossIsArDerived);
 
         // Distribute remaining space
         distributeRemainingMainSpace(flexLines, style, innerMainSize, mainGap, flexDirection);
@@ -1042,7 +1091,7 @@ public class FlexboxComputer {
         }
 
         // Determine used cross size for stretch items (uses stretched line.crossSize)
-        determineUsedCrossSize(flexLines, flexDirection, style);
+        determineUsedCrossSize(flexLines, flexDirection);
 
         // After AR derivation in determineUsedCrossSize, items may have larger main-axis sizes.
         // Compare item sums to detect actual changes (avoids re-adding gap which breaks cyclic gap resolution).
@@ -1074,7 +1123,7 @@ public class FlexboxComputer {
         }
 
         // Align items on cross axis (must be after lines are stretched)
-        alignItemsOnCrossAxis(flexLines, flexDirection, isWrapReverse);
+        alignItemsOnCrossAxis(flexLines, flexDirection, isWrapReverse, isWrap && !isRow && isRtl);
 
         // Perform the final layout pass: it positions every flex item and every out-of-flow
         // child and accumulates their scrollable overflow contributions into the container's
@@ -1085,7 +1134,7 @@ public class FlexboxComputer {
         FinalLayoutResult finalLayout = performFinalLayout(
             flexLines, node, containerSize, contentBoxInset, gap, style, flexDirection,
             isWrapReverse, border, padding, scrollbarGutter, paddingBoxInset, overflowContainer,
-            isRtl, isScrollContainer, reversedX, reversedY);
+            direction, isScrollContainer, reversedX, reversedY, hasDefiniteMainSize);
 
         // Layout hidden children (display: none)
         for (int order = 0; order < children.size(); order++) {
@@ -1157,6 +1206,7 @@ public class FlexboxComputer {
         for (NodeId childId : tree.getChildren(node)) {
             TaffyStyle childStyle = tree.getStyle(childId);
             if (childStyle.getBoxGenerationMode() == BoxGenerationMode.NONE) continue;
+            if (layoutComputer.usesInitialContainingBlock(node, childStyle)) continue;
 
             Layout childLayout = tree.getUnroundedLayout(childId);
             if (childLayout == null) continue;
@@ -1484,9 +1534,12 @@ public class FlexboxComputer {
         TaffySize<AvailableSpace> availableSpace,
         FlexDirection flexDirection,
         int lineCount,
-        float crossGap) {
+        float crossGap,
+        boolean knownMainIsDefinite,
+        boolean lineCrossSizeIsDefinite) {
 
         boolean isRow = flexDirection.isRow();
+        RequestedAxis mainAxis = isRow ? RequestedAxis.HORIZONTAL : RequestedAxis.VERTICAL;
 
         for (int itemIdx = 0, itemTotal = items.size(); itemIdx < itemTotal; itemIdx++) {
             FlexItem item = items.get(itemIdx);
@@ -1547,6 +1600,7 @@ public class FlexboxComputer {
             // FL-19 (#989): clamp a definite cross size by the transferred cross min/max so that
             // sizes transferred through the aspect ratio are based on the used cross size.
             float childKnownCross = TaffyMath.maybeClamp(crossSize, itemMinCross, itemMaxCross);
+            boolean childCrossIsDefinite = !isNaN(crossSize);
 
             if (item.alignSelf == AlignSelf.STRETCH && isNaN(childKnownCross)) {
                 boolean crossStartAuto = isRow ? item.marginIsAuto.top : item.marginIsAuto.left;
@@ -1558,6 +1612,7 @@ public class FlexboxComputer {
                     if (!isNaN(crossAvailValue)) {
                         // FL-09: a stretched item's known cross size is floored at zero.
                         childKnownCross = Math.max(crossAvailValue, 0f);
+                        childCrossIsDefinite = lineCrossSizeIsDefinite && !isNaN(crossAxisParentSize);
                     }
                 }
             }
@@ -1586,9 +1641,10 @@ public class FlexboxComputer {
             float boxSizingAdjustmentMain = item.boxSizingAdjustmentMain;
 
             // ST-01/FL-17: percentages, stretch and fit-content resolve against the container's
-            // inner main size. FL-15 replaces this with the explicit known_dimensions_are_definite
-            // flag; until then this is exactly the basis the existing percentage resolution used.
-            float percentResolutionMainSize = isRow ? nodeInnerSize.width : nodeInnerSize.height;
+            // inner main size, unless that size was derived from the container's own content.
+            float percentResolutionMainSize = !knownMainIsDefinite
+                                              ? NaN
+                                              : isRow ? nodeInnerSize.width : nodeInnerSize.height;
             float itemMarginMain = isRow
                                   ? item.margin.left + item.margin.right
                                   : item.margin.top + item.margin.bottom;
@@ -1651,6 +1707,8 @@ public class FlexboxComputer {
             }
 
             float basis;
+            item.flexBasisIsDefinite = exactBasis != null
+                || (childCrossIsDefinite && item.aspectRatio != null && !isNaN(item.aspectRatio));
             if (exactBasis != null) {
                 basis = exactBasis;
             } else {
@@ -1675,7 +1733,7 @@ public class FlexboxComputer {
                 // Use measureChildSize instead of performChildLayout to avoid setting 
                 // unroundedLayout prematurely. The flex base size calculation should only
                 // compute sizes, not perform full layout (matching Rust's measure_child_size).
-                FloatSize measuredSize = layoutComputer.measureChildSize(
+                basis = layoutComputer.measureChildSize(
                     item.nodeId,
                     childKnownDimensions,
                     childParentSize,
@@ -1683,10 +1741,9 @@ public class FlexboxComputer {
                     // Flex base size must NOT incorporate explicit min-size (min-size is applied later when clamping the
                     // hypothetical size). We keep CONTENT_SIZE here and apply max-size/aspect-ratio behavior in leaf sizing.
                     SizingMode.CONTENT_SIZE,
+                    mainAxis,
                     TaffyLine.FALSE
                 );
-
-                basis = isRow ? measuredSize.width : measuredSize.height;
             }
 
             item.flexBasis = Math.max(basis, paddingBorderMain); // Floor at padding+border
@@ -1725,17 +1782,17 @@ public class FlexboxComputer {
                 // Use childKnownDimensions (computed above with stretch logic applied)
                 // Per Rust flexbox.rs line 805: reuses child_known_dimensions for min-content measurement
                 // Use measureChildSize to avoid setting unroundedLayout prematurely
-                FloatSize minMeasuredSize = layoutComputer.measureChildSize(
+                float clampedMinContent = layoutComputer.measureChildSize(
                     item.nodeId,
                     childKnownDimensions,
                     childParentSize,
                     minContentAvailSpace,
                     SizingMode.CONTENT_SIZE,
+                    mainAxis,
                     TaffyLine.FALSE
                 );
 
                 // 4.5: clamp min-content size by specified size and max-size
-                float clampedMinContent = isRow ? minMeasuredSize.width : minMeasuredSize.height;
                 if (!isNaN(styleMainSize)) {
                     clampedMinContent = Math.min(clampedMinContent, styleMainSize);
                 }
@@ -2066,16 +2123,15 @@ public class FlexboxComputer {
                         // item's own preferred main size is applied by the fast path above, so this
                         // call must not let the leaf re-apply the style size (it also keeps the
                         // cache entries separate from inherent-size measures).
-                        FloatSize measured = layoutComputer.measureChildSize(
+                        float measuredMain = layoutComputer.measureChildSize(
                             item.nodeId,
                             childKnownDimensions,
                             nodeInnerSize,
                             childAvailSpace,
                             SizingMode.CONTENT_SIZE,
+                            isRow ? RequestedAxis.HORIZONTAL : RequestedAxis.VERTICAL,
                             TaffyLine.FALSE
                         );
-
-                        float measuredMain = isRow ? measured.width : measured.height;
 
                         // FL-18 (#1155): a known cross size is transferred through the item's
                         // aspect ratio and floors the measured content size.
@@ -2108,7 +2164,7 @@ public class FlexboxComputer {
                     // This represents the "flex fraction" needed to size the item to its content contribution
                     // FL-05: contentContribution already includes the main-axis margin, so the flex
                     // base size comparison must subtract it again (upstream #1335).
-                    float diff = contentContribution - marginMain - intrinsicFlexBasis;
+                    float diff = contentContribution - marginMain - item.flexBasis;
                     if (diff > 0.0f) {
                         item.contentFlexFraction = diff / Math.max(1.0f, item.flexGrow);
                     } else if (diff < 0.0f) {
@@ -2134,7 +2190,11 @@ public class FlexboxComputer {
 
                     float flexContribution;
                     if (item.contentFlexFraction > 0.0f) {
-                        flexContribution = Math.max(1.0f, item.flexGrow) * flexFraction;
+                        // The spec scales the contribution by a fractional grow factor. Web content
+                        // relies on factors below 1 being treated as 1, so only 0 removes it.
+                        flexContribution = item.flexGrow == 0.0f
+                                           ? 0.0f
+                                           : Math.max(1.0f, item.flexGrow) * flexFraction;
                     } else if (item.contentFlexFraction < 0.0f) {
                         float scaledShrinkFactor = Math.max(1.0f, item.flexShrink) * item.innerFlexBasis;
                         flexContribution = scaledShrinkFactor == 0.0f ? 0.0f : scaledShrinkFactor * flexFraction;
@@ -2142,32 +2202,24 @@ public class FlexboxComputer {
                         flexContribution = 0.0f;
                     }
 
+                    // CSS Flexbox 9.9.1 step 4: clamp by the max main size floored by the min main
+                    // size (upstream #1459). FL-05: the line sum is an outer contribution, so the
+                    // item margin belongs in it, but it is never clamped or scaled.
                     float styleMaxMain = isRow ? item.maxSize.width : item.maxSize.height;
-                    float maxMainSize = POSITIVE_INFINITY;
-                    if (!Float.isNaN(styleMaxMain)) maxMainSize = styleMaxMain;
-                    if (item.flexGrow == 0f) {
-                        float stylePreferredMain = isRow ? item.size.width : item.size.height;
-                        // FL-03: for column containers the clamping basis is the flex base size alone.
-                        float clampingBasis = isRow && !Float.isNaN(stylePreferredMain)
-                                              ? Math.max(item.flexBasis, stylePreferredMain)
-                                              : item.flexBasis;
-                        maxMainSize = Math.min(maxMainSize, clampingBasis);
-                    }
-                    float intrinsicFlexBasis = item.flexBasis;
-                    if (maxMainSize != POSITIVE_INFINITY) {
-                        intrinsicFlexBasis = Math.min(intrinsicFlexBasis, maxMainSize);
-                    }
-
-                    // FL-05: the line sum is an outer contribution, so the item margin belongs in it.
-                    // The target sizes are not written back here: the main-axis resolution below owns
-                    // them, and writing intrinsic-sizing values into targetSize leaked into final layout.
                     float marginMain = isRow
                                        ? item.margin.left + item.margin.right
                                        : item.margin.top + item.margin.bottom;
-                    float itemSize = intrinsicFlexBasis + flexContribution + marginMain;
+                    float itemSize = TaffyMath.clamp(
+                        item.flexBasis + flexContribution, item.resolvedMinimumMainSize, styleMaxMain) + marginMain;
 
                     if (floorByLargestItem) {
-                        largestItemSize = Math.max(largestItemSize, itemSize);
+                        // This floor exists for web compatibility: a wrapping row is never narrower
+                        // than an item's content contribution, whatever its grow factor and min/max.
+                        float unclampedContribution = flexFraction > 0.0f
+                                                      ? Math.max(1.0f, item.flexGrow) * flexFraction
+                                                      : flexContribution;
+                        largestItemSize = Math.max(
+                            largestItemSize, item.flexBasis + unclampedContribution + marginMain);
                     }
 
                     itemMainSizeSum += itemSize;
@@ -2202,12 +2254,15 @@ public class FlexboxComputer {
         FlexDirection flexDirection,
         FloatSize minSize,
         FloatSize maxSize,
-        float knownInnerMainSize) {
+        boolean knownMainIsDefinite,
+        boolean hasDefiniteMainSize) {
 
         List<FlexLine> lines = new ArrayList<>();
         boolean isRow = flexDirection.isRow();
 
-        if (!isWrap) {
+        // Wrapping requires a definite main size. A known main size derived from the container's own
+        // content puts every item in one line, which is how that size was measured.
+        if (!isWrap || (!isBalance && !knownMainIsDefinite)) {
             FlexLine line = new FlexLine();
             line.items = new ArrayList<>(items);
             line.crossSize = 0;
@@ -2221,15 +2276,10 @@ public class FlexboxComputer {
         float mainMinSize = isRow ? minSize.width : minSize.height;
         AvailableSpace outerMainAvail = isRow ? availableSpace.width : availableSpace.height;
 
-        // TODO(FL-15/C01): this approximates upstream's `has_definite_main_size` flag. A known main
-        // size derived from the container's own content (e.g. a flex-basis percentage that could not
-        // resolve) is indeterminate here; the real flag arrives with the definiteness work.
-        boolean hasDefiniteMainSize = !Float.isNaN(knownInnerMainSize);
-
         AvailableSpace mainAxisAvailableSpace;
-        if (isBalance && !hasDefiniteMainSize) {
-            // FL-21 (#1105): balanced line breaking requires a definite main size. Otherwise items
-            // are balanced without a size limit, matching how the container was sized under a
+        if (isBalance && !knownMainIsDefinite) {
+            // FL-21 (#1105): a known main size derived from the container's own content does not
+            // limit the lines. Items are balanced without a size limit, matching how the container was sized under a
             // min/max-content constraint (upstream collect_balanced_flex_lines).
             mainAxisAvailableSpace = AvailableSpace.maxContent();
         } else if (!Float.isNaN(mainMaxSize)) {
@@ -2474,11 +2524,11 @@ public class FlexboxComputer {
 
             float freeSpace;
             if (growing && sumFlexGrow < 1.0f) {
-                float scaledFreeSpace = initialFreeSpace * sumFlexGrow - totalMainAxisGap;
+                float scaledFreeSpace = initialFreeSpace * sumFlexGrow;
                 float remainingFreeSpace = nodeInnerMain - usedSpace;
                 freeSpace = Math.min(scaledFreeSpace, remainingFreeSpace);
             } else if (shrinking && sumFlexShrink < 1.0f) {
-                float scaledFreeSpace = initialFreeSpace * sumFlexShrink - totalMainAxisGap;
+                float scaledFreeSpace = initialFreeSpace * sumFlexShrink;
                 float remainingFreeSpace = nodeInnerMain - usedSpace;
                 freeSpace = Math.max(scaledFreeSpace, remainingFreeSpace);
             } else {
@@ -2588,12 +2638,22 @@ public class FlexboxComputer {
         TaffySize<AvailableSpace> availableSpace,
         boolean isWrap,
         int lineCount,
-        float crossGap) {
+        float crossGap,
+        boolean lineCrossSizeIsKnown,
+        boolean hasDefiniteMainSize) {
 
         boolean isRow = flexDirection.isRow();
 
         for (int itemIdx = 0, itemTotal = line.items.size(); itemIdx < itemTotal; itemIdx++) {
             FlexItem item = line.items.get(itemIdx);
+
+            // An item that is stretched to a line of known cross size is not measured: its
+            // hypothetical cross size would be used neither for the line nor for the item
+            // (upstream #1332).
+            if (lineCrossSizeIsKnown && isStretched(item, isRow) && !participatesInBaselineAlignment(item, isRow)) {
+                continue;
+            }
+
             float paddingBorderCross = item.paddingBorderCross;
 
             // FL-10 (#1234): available space is the child's border-box space, so the item's
@@ -2640,8 +2700,9 @@ public class FlexboxComputer {
 
             // ST-01/FL-17 (#1099): a cross size that is a sizing keyword (min-content,
             // max-content, fit-content, fit-content(...)) determines the available-space
-            // constraint the item is measured under. 'stretch' is not resolved here: it
-            // stretches to the flex line like align-self: stretch (determineUsedCrossSize).
+            // constraint the item is measured under. A definite 'stretch' size is the item's
+            // hypothetical cross size (#1454); the final stretching uses the flex line and may grow
+            // beyond it (determineUsedCrossSize).
             TaffyDimension crossDim = item.crossSizeDim;
             float crossResolutionBasis = isRow ? nodeInnerSize.height : nodeInnerSize.width;
             // FL-21 (#1105): a bare fit-content/stretch cross size is measured against the
@@ -2652,6 +2713,14 @@ public class FlexboxComputer {
                 crossDim, crossStretchSize, crossResolutionBasis);
             if (crossKeyword != null && crossKeyword.isMeasure()) {
                 availCross = crossKeyword.getMeasureAvailableSpace();
+            } else if (crossKeyword != null) {
+                // Like the final stretched size, not clamped by min/max sizes transferred through
+                // the aspect ratio (#1458).
+                itemCross = Math.max(
+                    TaffyMath.clamp(crossKeyword.getExactValue(),
+                        isRow ? item.minSize.height : item.minSize.width,
+                        isRow ? item.maxSize.height : item.maxSize.width),
+                    paddingBorderCross);
             }
 
             float childInnerCross;
@@ -2675,16 +2744,18 @@ public class FlexboxComputer {
                     availCross,
                     !Float.isNaN(containerMainSize) ? AvailableSpace.definite(containerMainSize) : availableSpace.height);
 
-                // Use measureChildSize instead of performChildLayout to avoid setting 
-                // unroundedLayout prematurely during hypothetical size calculation
-                FloatSize measuredSize = layoutComputer.measureChildSize(
+                // Measure only, to avoid setting unroundedLayout prematurely during hypothetical
+                // size calculation
+                FloatSize measuredSize = layoutComputer.layoutItem(
                     item.nodeId,
-                    knownDims,
-                    nodeInnerSize,
-                    childAvailSpace,
+                    RunMode.COMPUTE_SIZE,
                     SizingMode.CONTENT_SIZE,
-                    TaffyLine.FALSE
-                );
+                    isRow ? RequestedAxis.VERTICAL : RequestedAxis.HORIZONTAL,
+                    knownDims,
+                    knownDimensionDefiniteness(item, isRow, hasDefiniteMainSize),
+                    nodeInnerSize,
+                    childAvailSpace
+                ).size();
 
                 float measuredCross = isRow ? measuredSize.height : measuredSize.width;
                 childInnerCross = TaffyMath.clamp(measuredCross, itemMinCross, itemMaxCross);
@@ -2707,7 +2778,8 @@ public class FlexboxComputer {
         List<FlexLine> flexLines,
         FloatSize nodeInnerSize,
         TaffySize<AvailableSpace> availableSpace,
-        FlexDirection flexDirection) {
+        FlexDirection flexDirection,
+        boolean hasDefiniteMainSize) {
 
         boolean isRow = flexDirection.isRow();
 
@@ -2774,13 +2846,15 @@ public class FlexboxComputer {
                     childAvailHeight.maybeSub(childMarginVertical).maybeMax(0f)
                 );
 
-                LayoutOutput output = layoutComputer.performChildLayout(
+                LayoutOutput output = layoutComputer.layoutItem(
                     item.nodeId,
-                    knownDimensions,
-                    nodeInnerSize,
-                    childAvailableSpace,
+                    RunMode.PERFORM_LAYOUT,
                     SizingMode.CONTENT_SIZE,
-                    TaffyLine.FALSE
+                    RequestedAxis.BOTH,
+                    knownDimensions,
+                    knownDimensionDefiniteness(item, isRow, hasDefiniteMainSize),
+                    nodeInnerSize,
+                    childAvailableSpace
                 );
 
                 // A scroll-container item's baseline is clamped to its border box, and a scroll
@@ -2801,9 +2875,8 @@ public class FlexboxComputer {
     private void calculateCrossSize(
         List<FlexLine> lines,
         FloatSize nodeInnerSize,
-        TaffySize<AvailableSpace> availableSpace,
         FlexDirection flexDirection,
-        TaffyStyle containerStyle,
+        boolean isWrap,
         FloatSize minSize,
         FloatSize maxSize,
         FloatRect contentBoxInset,
@@ -2812,21 +2885,20 @@ public class FlexboxComputer {
         boolean isRow = flexDirection.isRow();
         float innerCrossSize = isRow ? nodeInnerSize.height : nodeInnerSize.width;
 
-        // Get original cross-axis available space for fallback
-        AvailableSpace crossAxisAvailSpace = isRow ? availableSpace.height : availableSpace.width;
-
         // If the flex container is single-line and has a definite cross size,
         // the cross size of the flex line is the flex container's inner cross size.
         // Exception: when cross is AR-derived, allow content to grow beyond the AR value.
-        boolean isWrap = containerStyle.getFlexWrap().isMultiLine();
         if (!isWrap && lines.size() == 1 && !Float.isNaN(innerCrossSize) && !crossIsArDerived) {
-            // When container has a definite cross size, line cross size equals the container's inner cross size
-            // No need to apply min/max here - those constraints were already applied when determining container size
-            float lineCrossSize = innerCrossSize;
-            lineCrossSize = Math.max(lineCrossSize, 0);
-
+            // The line fills the container's cross size, clamped like the container itself is
+            // (calculateContainerSize).
+            float crossInset = isRow
+                               ? contentBoxInset.top + contentBoxInset.bottom
+                               : contentBoxInset.left + contentBoxInset.right;
             var first = lines.get(0);
-            first.crossSize = lineCrossSize;
+            first.crossSize = Math.max(TaffyMath.clamp(
+                innerCrossSize + crossInset,
+                isRow ? minSize.height : minSize.width,
+                isRow ? maxSize.height : maxSize.width) - crossInset, 0f);
 
             // Still need to calculate each item's cross size for layout. FL-19 (#989): clamp by
             // the sizes transferred through the aspect ratio, matching the hypothetical cross size.
@@ -2841,50 +2913,11 @@ public class FlexboxComputer {
                 float marginCross = isRow
                                     ? item.margin.top + item.margin.bottom
                                     : item.margin.left + item.margin.right;
-                // FL-10 (#1234): the available space passed to the child excludes its margins.
-                float availableCross = Math.max(innerCrossSize - marginCross, 0f);
-
-                float crossSize;
-                if (!Float.isNaN(itemCrossSize)) {
-                    crossSize = TaffyMath.clamp(itemCrossSize, itemMinCross, itemMaxCross);
-                } else {
-                    // Measure to get content size
-                    float targetMain = isRow ? item.targetSize.width : item.targetSize.height;
-                    FloatSize knownDimensions = isRow
-                                                ? new FloatSize(targetMain, NaN)
-                                                : new FloatSize(NaN, targetMain);
-
-                    // ST-01/FL-17: a sizing keyword on the cross axis replaces the definite
-                    // line cross size as the constraint for this measurement. `stretch` is
-                    // ignored here (it is staged from the line in determineUsedCrossSize).
-                    TaffyDimension crossDim = item.crossSizeDim;
-                    float crossResolutionBasis = isRow ? nodeInnerSize.height : nodeInnerSize.width;
-                    float crossStretchSize = TaffyMath.maybeSub(crossResolutionBasis, marginCross);
-                    SizingKeyword.Resolution crossKeyword = SizingKeyword.resolve(
-                        crossDim, crossStretchSize, crossResolutionBasis);
-                    AvailableSpace measuredCrossAvail =
-                        crossKeyword != null && crossKeyword.isMeasure()
-                        ? crossKeyword.getMeasureAvailableSpace()
-                        : AvailableSpace.definite(availableCross);
-
-                    TaffySize<AvailableSpace> availSpace = new TaffySize<>(
-                        isRow ? AvailableSpace.definite(targetMain) : measuredCrossAvail,
-                        isRow ? measuredCrossAvail : AvailableSpace.definite(targetMain)
-                    );
-
-                    // Use measureChildSize to avoid setting unroundedLayout prematurely
-                    FloatSize measuredSize = layoutComputer.measureChildSize(
-                        item.nodeId,
-                        knownDimensions,
-                        nodeInnerSize,
-                        availSpace,
-                        SizingMode.CONTENT_SIZE,
-                        TaffyLine.FALSE
-                    );
-
-                    crossSize = isRow ? measuredSize.height : measuredSize.width;
-                    crossSize = TaffyMath.clamp(crossSize, itemMinCross, itemMaxCross);
-                }
+                // An item without a cross size of its own uses its hypothetical cross size. (Zero for
+                // a stretched item, whose used cross size is set from the line later.)
+                float crossSize = !Float.isNaN(itemCrossSize)
+                                  ? TaffyMath.clamp(itemCrossSize, itemMinCross, itemMaxCross)
+                                  : isRow ? item.hypotheticalInnerSize.height : item.hypotheticalInnerSize.width;
                 crossSize = Math.max(crossSize, paddingBorderCross);
 
                 FlexItem.setCrossAxis(item.targetSize, isRow, crossSize);
@@ -2965,7 +2998,6 @@ public class FlexboxComputer {
         // If the flex container is single-line, then clamp the line's cross-size 
         // to be within the container's computed min and max cross sizes.
         // Note: This is separate from align-content: stretch which is handled later.
-        // isWrap is already defined at the start of this method
         if (!isWrap && lines.size() == 1) {
             // Use the already-resolved min/max sizes (includes box-sizing adjustment)
             float resolvedMinCross = isRow ? minSize.height : minSize.width;
@@ -3110,7 +3142,8 @@ public class FlexboxComputer {
         }
     }
 
-    private void alignItemsOnCrossAxis(List<FlexLine> lines, FlexDirection flexDirection, boolean isWrapReverse) {
+    private void alignItemsOnCrossAxis(
+        List<FlexLine> lines, FlexDirection flexDirection, boolean isWrapReverse, boolean isRtlWrappingColumn) {
         boolean isRow = flexDirection.isRow();
 
         for (int lineIdx = 0, lineTotal = lines.size(); lineIdx < lineTotal; lineIdx++) {
@@ -3174,7 +3207,7 @@ public class FlexboxComputer {
                 // 14. Align all flex items along the cross-axis (no auto margins)
                 // Use the align_flex_items_along_cross_axis logic from Rust
                 item.offsetCross = computeAlignItemsOffset(
-                    item, freeSpace, maxBaseline, maxBaselineToBottomDistance, isRow, isWrapReverse);
+                    item, freeSpace, maxBaseline, maxBaselineToBottomDistance, isRow, isWrapReverse, isRtlWrappingColumn);
             }
         }
     }
@@ -3204,7 +3237,8 @@ public class FlexboxComputer {
         float maxBaseline,
         float maxBaselineToBottomDistance,
         boolean isRow,
-        boolean isWrapReverse) {
+        boolean isWrapReverse,
+        boolean isRtlWrappingColumn) {
         // ST-02 (#952): resolve the safe overflow-position modifier once; the switch below then
         // only sees bare keywords (safe start/end/flex-*/center collapse to START on overflow).
         AlignSelf alignSelf = AlignmentHelper.resolveSelfSafety(item.alignSelf, freeSpace < 0f);
@@ -3231,9 +3265,9 @@ public class FlexboxComputer {
                     }
                     return maxBaseline - item.baseline;
                 } else {
-                    // Until we support vertical writing modes, baseline alignment only makes sense if
-                    // the direction is row, so we treat it as flex-start alignment in columns.
-                    return isWrapReverse ? freeSpace : 0;
+                    // Without vertical writing modes there is no baseline to align in a column, so the item goes to
+                    // the start, except that browsers put it at the left edge of a wrapping column in both directions.
+                    return isWrapReverse ^ isRtlWrappingColumn ? freeSpace : 0;
                 }
             case STRETCH:
             default:
@@ -3363,7 +3397,7 @@ public class FlexboxComputer {
      * and neither of its cross-axis margins are auto, the used outer cross size is the
      * used cross size of its flex line, clamped according to the item's used min and max cross sizes.
      */
-    private void determineUsedCrossSize(List<FlexLine> lines, FlexDirection flexDirection, TaffyStyle containerStyle) {
+    private void determineUsedCrossSize(List<FlexLine> lines, FlexDirection flexDirection) {
         boolean isRow = flexDirection.isRow();
 
         for (int lineIdx = 0, lineTotal = lines.size(); lineIdx < lineTotal; lineIdx++) {
@@ -3372,36 +3406,7 @@ public class FlexboxComputer {
 
             for (int itemIdx = 0, itemTotal = line.items.size(); itemIdx < itemTotal; itemIdx++) {
                 FlexItem item = line.items.get(itemIdx);
-                // Check if item should stretch. Items are generated with their align-self already
-                // resolved (AUTO inherited, NORMAL/SELF_* resolved), so this fallback only guards
-                // callers that construct items differently.
-                AlignSelf alignSelf = item.alignSelf;
-                if (alignSelf == null || alignSelf == AlignSelf.AUTO) {
-                    AlignItems alignItems = AlignmentHelper.resolveNormal(
-                        containerStyle.getAlignItems(), AlignItems.STRETCH);
-                    alignSelf = (alignItems != null) ? AlignSelf.fromAlignItems(alignItems) : AlignSelf.STRETCH;
-                }
-
-                boolean shouldStretch = alignSelf == AlignSelf.STRETCH;
-
-                // Check if cross size is auto (null in our case)
-                float itemCrossSize = isRow ? item.size.height : item.size.width;
-                boolean crossSizeIsAuto = Float.isNaN(itemCrossSize);
-
-                // Check if cross margins are not auto - stretch only applies if neither cross margin is auto
-                boolean crossStartAuto = isRow ? item.marginIsAuto.top : item.marginIsAuto.left;
-                boolean crossEndAuto = isRow ? item.marginIsAuto.bottom : item.marginIsAuto.right;
-                boolean marginsAreNotAuto = !crossStartAuto && !crossEndAuto;
-
-                // ST-01 (#1099): a cross size of 'stretch' stretches to the flex line like
-                // align-self: stretch, but regardless of the alignment style (upstream's
-                // is_stretched predicate). align-self: stretch keeps its auto-size probe.
-                TaffyDimension crossDimStyle = item.crossSizeDim;
-                boolean crossIsStretch = crossDimStyle != null && crossDimStyle.isStretch();
-                boolean stretchesCross = marginsAreNotAuto
-                        && (crossIsStretch || (shouldStretch && crossSizeIsAuto));
-
-                if (stretchesCross) {
+                if (isStretched(item, isRow)) {
                     // Stretch the item to fill the line's cross size
                     float marginCross = isRow
                                         ? item.margin.top + item.margin.bottom
@@ -3488,7 +3493,7 @@ public class FlexboxComputer {
             FlexLine line = lines.get(lineIdx);
             contentCross += line.crossSize;
         }
-        contentCross += (isRow ? gap.height : gap.width) * (lines.size() - 1);
+        contentCross += (isRow ? gap.height : gap.width) * Math.max(0, lines.size() - 1);
 
         // Determine main container size
         float knownMain = styledBasedKnownDimensions != null
@@ -3535,8 +3540,11 @@ public class FlexboxComputer {
             containerCross = contentCross + crossContentBoxInset;
         }
 
-        // Apply min/max
-        containerMain = TaffyMath.clamp(containerMain, isRow ? minSize.width : minSize.height, isRow ? maxSize.width : maxSize.height);
+        // Apply min/max. A main size known up front is taken as it is: it is what the parent asked
+        // for and what a measurement of this container reports (upstream #1446).
+        if (isNaN(knownMain) || mainIsArDerived) {
+            containerMain = TaffyMath.clamp(containerMain, isRow ? minSize.width : minSize.height, isRow ? maxSize.width : maxSize.height);
+        }
         containerCross = TaffyMath.clamp(containerCross, isRow ? minSize.height : minSize.width, isRow ? maxSize.height : maxSize.width);
 
         // Ensure at least padding/border size
@@ -3572,10 +3580,13 @@ public class FlexboxComputer {
         FloatSize scrollbarGutter,
         FloatRect paddingBoxInset,
         ScrollableOverflowUtil.Container overflowContainer,
-        boolean isRtl,
+        TaffyDirection direction,
         boolean isScrollContainer,
         boolean reversedX,
-        boolean reversedY) {
+        boolean reversedY,
+        boolean hasDefiniteMainSize) {
+
+        boolean isRtl = direction.isRtl();
 
         TaffyTree tree = layoutComputer.getTree();
         boolean isRow = flexDirection.isRow();
@@ -3706,13 +3717,15 @@ public class FlexboxComputer {
                     AvailableSpace.definite(Math.max(containerSize.height - itemMarginVertical, 0f))
                 );
 
-                LayoutOutput output = layoutComputer.performChildLayout(
+                LayoutOutput output = layoutComputer.layoutItem(
                     item.nodeId,
-                    knownDimensions,
-                    nodeInnerSize,
-                    childAvailableSpace,
+                    RunMode.PERFORM_LAYOUT,
                     SizingMode.CONTENT_SIZE,
-                    TaffyLine.FALSE
+                    RequestedAxis.BOTH,
+                    knownDimensions,
+                    knownDimensionDefiniteness(item, isRow, hasDefiniteMainSize),
+                    nodeInnerSize,
+                    childAvailableSpace
                 );
 
                 // Apply offsets
@@ -3731,21 +3744,16 @@ public class FlexboxComputer {
                     y = crossOffset + item.offsetCross + item.margin.top;
                 } else {
                     if (isRtl) {
-                        // RTL column layout: cross axis starts from right edge
-                        // x = right edge - cross offset - item cross end position + margin.left
-                        float itemCrossSize = item.targetSize.width;
-                        x = contentBoxInset.left + innerCrossSize - item.offsetCross - itemCrossSize - item.margin.right;
+                        x = contentBoxInset.left + innerCrossSize - line.offsetCross - item.offsetCross
+                            - item.margin.right - item.targetSize.width;
                     } else {
                         x = crossOffset + item.offsetCross + item.margin.left;
                     }
                     y = mainOffset + item.offsetMain + item.margin.top;
                 }
 
-                // Handle relative positioning
-                if (!isNaN(item.inset.left)) x += item.inset.left;
-                else if (!isNaN(item.inset.right)) x -= item.inset.right;
-                if (!isNaN(item.inset.top)) y += item.inset.top;
-                else if (!isNaN(item.inset.bottom)) y -= item.inset.bottom;
+                x += relativeOffset(item.inset.left, item.inset.right, isRtl);
+                y += relativeOffset(item.inset.top, item.inset.bottom, false);
 
                 // The item's scrollbar gutter is fixed by its style (see FlexItem#scrollbarSize).
                 FloatSize scrollbarSize = item.scrollbarSize;
@@ -3834,12 +3842,8 @@ public class FlexboxComputer {
         // Layout absolutely positioned children and union their contributions. An absolutely
         // positioned box does not extend the container's padding (upstream oof.rs passes a zero
         // margin and a zero-padding container), so only its own border box/overflow propagates.
-        // FL-23 (#1072): the default justify-content behaves as flex-start (upstream resolves
-        // `normal` to FLEX_START for flex containers), not writing-mode-relative start.
-        JustifyContent jc = containerStyle.justifyContent != AlignContent.AUTO ? containerStyle.getJustifyContent() : JustifyContent.FLEX_START;
         FloatRect absoluteOverflow = layoutAbsoluteChildren(
-            node, containerSize, contentBoxInset, flexDirection, containerStyle.getAlignItems(), jc,
-            isWrapReverse, isRtl, border, scrollbarGutter, paddingBoxInset, overflowContainer);
+            node, containerStyle, containerSize, contentBoxInset, paddingBoxInset, isWrapReverse, direction);
         accumulated = ScrollableOverflowUtil.union(accumulated, absoluteOverflow);
 
         ScrollableOverflow scrollableOverflow = ScrollableOverflowUtil.finalizeScrollableOverflow(
@@ -3852,281 +3856,71 @@ public class FlexboxComputer {
         return new FinalLayoutResult(firstVerticalBaseline, scrollableOverflow);
     }
 
-    private FloatRect layoutAbsoluteChildren(NodeId node, FloatSize containerSize, FloatRect contentBoxInset,
-                                             FlexDirection flexDirection, AlignItems alignItems, JustifyContent justifyContent,
-                                             boolean isWrapReverse, boolean isRtl, FloatRect border, FloatSize scrollbarGutter,
-                                             FloatRect paddingBoxInset,
-                                             ScrollableOverflowUtil.Container overflowContainer) {
+    /** Moves a relatively positioned item. The inset at the start of the axis wins if both are given. */
+    private static float relativeOffset(float insetStart, float insetEnd, boolean reversed) {
+        if (isNaN(insetStart) && isNaN(insetEnd)) return 0f;
+        boolean useEnd = isNaN(insetStart) || reversed && !isNaN(insetEnd);
+        return useEnd ? -insetEnd : insetStart;
+    }
+
+    /**
+     * Lays out the absolutely positioned children. Without insets they are aligned within the content box as if each of
+     * them were the only item of the container.
+     *
+     * @return what they contribute to the scrollable overflow, relative to the padding box
+     */
+    private FloatRect layoutAbsoluteChildren(NodeId node, TaffyStyle containerStyle, FloatSize containerSize,
+                                             FloatRect contentBoxInset, FloatRect paddingBoxInset,
+                                             boolean isWrapReverse, TaffyDirection direction) {
         TaffyTree tree = layoutComputer.getTree();
+        FlexDirection flexDirection = containerStyle.getFlexDirection();
         boolean isRow = flexDirection.isRow();
-        // FL-23 (#1072): an axis is writing-mode relative only when it is horizontal. The flex
-        // start edge is reversed by a reversed flex-direction and by RTL on the main axis, and by
-        // wrap-reverse and by RTL on a horizontal cross axis. `start`/`end` themselves are never
-        // affected by the flex reversal flags.
+        boolean isRtl = direction.isRtl();
         boolean mainIsRtl = isRow && isRtl;
         boolean crossIsRtl = !isRow && isRtl;
-        boolean mainAxisFlexStartReversed = flexDirection.isReverse() ^ mainIsRtl;
-        boolean crossAxisFlexStartReversed = isWrapReverse ^ crossIsRtl;
-        FloatRect overflowRect = FloatRect.zero();
 
-        // Out-of-flow boxes do not extend their containing block's padding (upstream oof.rs uses
-        // a zero-padding container), so a separate container description is used for their
-        // contributions. The clipping rules and the physical frame are the same.
-        ScrollableOverflowUtil.Container absoluteContainer = new ScrollableOverflowUtil.Container(
-            overflowContainer.parentIsScrollContainer(),
-            overflowContainer.parentSize(),
-            overflowContainer.reversedX(),
-            overflowContainer.reversedY(),
-            FloatRect.zero()
-        );
+        // A safe justify-content is not honored here, as browsers do not either.
+        JustifyContent justifyContent = containerStyle.justifyContent == AlignContent.AUTO
+            ? JustifyContent.FLEX_START : AlignmentHelper.keyword(containerStyle.getJustifyContent());
+        OutOfFlowLayout.Edge mainEdge = switch (justifyContent) {
+            case CENTER, SPACE_AROUND, SPACE_EVENLY -> OutOfFlowLayout.Edge.CENTER;
+            // Relative to the writing mode, while everything else follows the direction of the flex container.
+            case START -> OutOfFlowLayout.Edge.of(false, mainIsRtl);
+            case END -> OutOfFlowLayout.Edge.of(true, mainIsRtl);
+            case FLEX_END -> OutOfFlowLayout.Edge.of(true, flexDirection.isReverse() ^ mainIsRtl);
+            default -> OutOfFlowLayout.Edge.of(false, flexDirection.isReverse() ^ mainIsRtl);
+        };
 
-        for (NodeId childId : tree.getChildren(node)) {
-            TaffyStyle childStyle = tree.getStyle(childId);
+        OutOfFlowLayout outOfFlow = new OutOfFlowLayout(layoutComputer, node, direction, containerStyle.getOverflow(),
+            new FloatRect(
+                paddingBoxInset.left, containerSize.width - paddingBoxInset.right,
+                paddingBoxInset.top, containerSize.height - paddingBoxInset.bottom));
+        List<NodeId> children = tree.getChildren(node);
+        for (int order = 0; order < children.size(); order++) {
+            NodeId child = children.get(order);
+            TaffyStyle childStyle = tree.getStyle(child);
             if (!childStyle.getPosition().isOutOfFlow()) continue;
             if (childStyle.getBoxGenerationMode() == BoxGenerationMode.NONE) continue;
 
-            // Area available for positioning (container size minus border and scrollbar gutter)
-            float insetRelativeWidth = containerSize.width - border.left - border.right - scrollbarGutter.width;
-            float insetRelativeHeight = containerSize.height - border.top - border.bottom - scrollbarGutter.height;
-
-            TaffyRect<LengthPercentageAuto> insetStyle = childStyle.getInset();
-            float left = insetStyle.left.maybeResolve(insetRelativeWidth);
-            float right = insetStyle.right.maybeResolve(insetRelativeWidth);
-            float top = insetStyle.top.maybeResolve(insetRelativeHeight);
-            float bottom = insetStyle.bottom.maybeResolve(insetRelativeHeight);
-
-            // Margins resolve against inset-relative width
-            FloatRect marginOption = resolveMarginToOption(childStyle.getMargin(), insetRelativeWidth);
-            FloatRect margin = new FloatRect(
-                isNaN(marginOption.left) ? 0f : marginOption.left,
-                isNaN(marginOption.right) ? 0f : marginOption.right,
-                isNaN(marginOption.top) ? 0f : marginOption.top,
-                isNaN(marginOption.bottom) ? 0f : marginOption.bottom
-            );
-
-            // An `auto` size of an absolutely positioned *replaced* element resolves to its
-            // intrinsic size instead of being stretched between its insets (upstream #1203).
-            boolean isReplaced = childStyle.getItemIsReplaced();
-
-            // Compute size
-            Float aspectRatio = childStyle.getAspectRatio();
-            FloatRect itemPadding = Resolve.resolveRectOrZero(childStyle.getPadding(), insetRelativeWidth);
-            FloatRect itemBorder = Resolve.resolveRectOrZero(childStyle.getBorder(), insetRelativeWidth);
-            FloatSize paddingBorderSum = new FloatSize(
-                itemPadding.left + itemPadding.right + itemBorder.left + itemBorder.right,
-                itemPadding.top + itemPadding.bottom + itemBorder.top + itemBorder.bottom
-            );
-
-            FloatSize boxSizingAdj = childStyle.getBoxSizing() == BoxSizing.CONTENT_BOX
-                                     ? paddingBorderSum
-                                     : FloatSize.ZERO;
-
-            FloatSize styleSize = maybeAdd(maybeApplyAspectRatio(
-                Resolve.maybeResolveSize(childStyle.getSize(), new FloatSize(insetRelativeWidth, insetRelativeHeight)),
-                aspectRatio), boxSizingAdj);
-            // NOTE: padding/border must always be a lower bound for the used size.
-            // TaffyMath.maybeMax preserves "undefined" when the *left* operand is null, so we must
-            // put paddingBorderSum on the left to ensure it applies even when min-size is not set.
-            FloatSize minSz = maybeMax(paddingBorderSum, maybeAdd(maybeApplyAspectRatio(
-                Resolve.maybeResolveSize(childStyle.getMinSize(), new FloatSize(insetRelativeWidth, insetRelativeHeight)),
-                aspectRatio), boxSizingAdj));
-            FloatSize maxSz = maybeAdd(maybeApplyAspectRatio(
-                Resolve.maybeResolveSize(childStyle.getMaxSize(), new FloatSize(insetRelativeWidth, insetRelativeHeight)),
-                aspectRatio), boxSizingAdj);
-
-            FloatSize knownDimensions = maybeClamp(styleSize, minSz, maxSz);
-
-            // Fill from insets if not set. A replaced element is not stretched: its auto size
-            // resolves to its intrinsic size instead (upstream #1203).
-            if (!isReplaced && isNaN(knownDimensions.width) && !isNaN(left) && !isNaN(right)) {
-                float newWidth = TaffyMath.maybeSub(TaffyMath.maybeSub(insetRelativeWidth, marginOption.left), marginOption.right);
-                knownDimensions = new FloatSize(
-                    Math.max(!isNaN(newWidth) ? newWidth - left - right : 0f, 0f),
-                    knownDimensions.height
-                );
-                knownDimensions = maybeClamp(maybeApplyAspectRatio(knownDimensions, aspectRatio), minSz, maxSz);
-            }
-            if (!isReplaced && isNaN(knownDimensions.height) && !isNaN(top) && !isNaN(bottom)) {
-                float newHeight = TaffyMath.maybeSub(TaffyMath.maybeSub(insetRelativeHeight, marginOption.top), marginOption.bottom);
-                knownDimensions = new FloatSize(
-                    knownDimensions.width,
-                    Math.max(!isNaN(newHeight) ? newHeight - top - bottom : 0f, 0f)
-                );
-                knownDimensions = maybeClamp(maybeApplyAspectRatio(knownDimensions, aspectRatio), minSz, maxSz);
-            }
-
-            TaffySize<AvailableSpace> availableSpace = new TaffySize<>(
-                AvailableSpace.definite(containerSize.width),
-                AvailableSpace.definite(containerSize.height)
-            );
-
-            LayoutOutput measuredOutput = layoutComputer.performChildLayout(
-                childId,
-                knownDimensions,
-                new FloatSize(insetRelativeWidth, insetRelativeHeight),
-                availableSpace,
-                // Absolute positioned nodes need inherent sizing so that min/max constraints and aspect-ratio
-                // resolution are applied by leaf/layout algorithms.
-                SizingMode.INHERENT_SIZE,
-                TaffyLine.FALSE
-            );
-
-            FloatSize finalSize = maybeClamp(
-                new FloatSize(
-                    !isNaN(knownDimensions.width) ? knownDimensions.width : measuredOutput.size().width,
-                    !isNaN(knownDimensions.height) ? knownDimensions.height : measuredOutput.size().height
-                ),
-                minSz, maxSz
-            );
-
-            // PA-05: when an axis had to be sized from content, the measured output was produced
-            // against an indefinite containing block. Re-run the child layout with the definite
-            // final size so percentage sizes in its subtree resolve against it; the returned
-            // output supplies the content size (and the descendant layouts) used below, while the
-            // final size, auto margins and offsets keep using `finalSize`.
-            LayoutOutput output = layoutComputer.performDefiniteAbsoluteChildLayout(
-                childId,
-                knownDimensions,
-                finalSize,
-                new FloatSize(insetRelativeWidth, insetRelativeHeight),
-                availableSpace,
-                SizingMode.INHERENT_SIZE,
-                measuredOutput
-            );
-
-            // Auto margins only absorb free space in an axis where *both* insets are non-auto;
-            // with one (or no) inset the axis is over-constrained and they resolve to 0.
-            // The free space is measured against the positioning area (the container's border box
-            // less border and scrollbar gutter), and a margin only counts when its own inset is
-            // set. Upstream #1202 (3307c7e0).
-            float nonAutoXMarginSum = (isNaN(left) ? 0f : margin.left) + (isNaN(right) ? 0f : margin.right);
-            float nonAutoYMarginSum = (isNaN(top) ? 0f : margin.top) + (isNaN(bottom) ? 0f : margin.bottom);
-            FloatSize freeSpace = new FloatSize(
-                !isNaN(left) && !isNaN(right)
-                ? Math.max(0f, insetRelativeWidth - left - right - finalSize.width - nonAutoXMarginSum)
-                : 0f,
-                !isNaN(top) && !isNaN(bottom)
-                ? Math.max(0f, insetRelativeHeight - top - bottom - finalSize.height - nonAutoYMarginSum)
-                : 0f
-            );
-
-            // Resolve auto margins
-            float autoMarginWidth = 0f;
-            int autoMarginCountX = (Float.isNaN(marginOption.left) ? 1 : 0) + (Float.isNaN(marginOption.right) ? 1 : 0);
-            if (autoMarginCountX > 0) {
-                autoMarginWidth = freeSpace.width / autoMarginCountX;
-            }
-
-            float autoMarginHeight = 0f;
-            int autoMarginCountY = (Float.isNaN(marginOption.top) ? 1 : 0) + (Float.isNaN(marginOption.bottom) ? 1 : 0);
-            if (autoMarginCountY > 0) {
-                autoMarginHeight = freeSpace.height / autoMarginCountY;
-            }
-
-            FloatRect resolvedMargin = new FloatRect(
-                !Float.isNaN(marginOption.left) ? marginOption.left : autoMarginWidth,
-                !Float.isNaN(marginOption.right) ? marginOption.right : autoMarginWidth,
-                !Float.isNaN(marginOption.top) ? marginOption.top : autoMarginHeight,
-                !Float.isNaN(marginOption.bottom) ? marginOption.bottom : autoMarginHeight
-            );
-
-            // Determine flex-relative insets
-            float startMain, endMain, startCross, endCross;
-            if (isRow) {
-                startMain = left;
-                endMain = right;
-                startCross = top;
-                endCross = bottom;
-            } else {
-                startMain = top;
-                endMain = bottom;
-                startCross = left;
-                endCross = right;
-            }
-
-            // Get child's align-self or fall back to container's align-items
-            AlignItems alignSelf = childStyle.getAlignSelf();
-            if (alignSelf == null || alignSelf == AlignItems.AUTO) alignSelf = alignItems;
-            AlignSelf alignSelfEnum = AlignSelf.fromAlignItems(alignSelf);
-
-            // Calculate main-axis offset. FL-23 (#1072): the static position follows the flex
-            // main axis (reversed flex-direction, RTL for row containers) while the explicit
-            // `start`/`end` keywords follow the writing mode only.
-            float offsetMain = computeAbsoluteMainOffset(
-                startMain, endMain, finalSize, containerSize, border, scrollbarGutter,
-                contentBoxInset, resolvedMargin, justifyContent, isRow,
-                mainIsRtl, mainAxisFlexStartReversed
-            );
-
-            // FL-22 (#958): a `safe` cross-axis self-alignment falls back to logical start when the
-            // item's outer cross size (used size plus resolved margins) overflows the static-position
-            // alignment container, which is the container's content box.
-            float crossContainerSize = isRow ? containerSize.height : containerSize.width;
-            float crossContentBoxInsetSum = isRow
-                                            ? contentBoxInset.top + contentBoxInset.bottom
-                                            : contentBoxInset.left + contentBoxInset.right;
-            float crossOuterSize = (isRow ? finalSize.height : finalSize.width)
-                                   + (isRow ? resolvedMargin.top + resolvedMargin.bottom
-                                            : resolvedMargin.left + resolvedMargin.right);
-            boolean crossOverflows = crossOuterSize > crossContainerSize - crossContentBoxInsetSum;
-
-            // Calculate cross-axis offset. FL-23 (#1072): the flex-relative keywords follow the
-            // cross axis (wrap-reverse, RTL for column containers) while `start`/`end`/`baseline`
-            // follow the writing mode only.
-            float offsetCross = computeAbsoluteCrossOffset(
-                startCross, endCross, finalSize, containerSize, border, scrollbarGutter,
-                contentBoxInset, resolvedMargin, alignSelfEnum, isRow,
-                crossIsRtl, crossAxisFlexStartReversed, crossOverflows
-            );
-
-            // Convert to x, y
-            float x, y;
-            if (isRow) {
-                x = offsetMain;
-                y = offsetCross;
-            } else {
-                x = offsetCross;
-                y = offsetMain;
-            }
-
-            TaffyPoint<Overflow> overflow = childStyle.getOverflow();
-            FloatSize scrollbarSize = new FloatSize(
-                overflow.y == Overflow.SCROLL ? childStyle.getScrollbarWidth() : 0f,
-                overflow.x == Overflow.SCROLL ? childStyle.getScrollbarWidth() : 0f
-            );
-
-            ScrollableOverflow childOverflow =
-                output.scrollableOverflow() != null ? output.scrollableOverflow() : ScrollableOverflow.ZERO;
-            Layout layout = new Layout(
-                0,
-                new FloatPoint(x, y),
-                finalSize,
-                output.contentSize(),
-                childOverflow,
-                scrollbarSize,
-                itemBorder,
-                itemPadding,
-                resolvedMargin
-            );
-
-            tree.setUnroundedLayout(childId, layout);
-
-            // P4/SO-01/SO-02: absolute children contribute from the padding-box frame as well. The
-            // shared helper receives a zero margin (upstream oof.rs passes Rect::ZERO), so their
-            // margins never extend or shrink the container's reachable region.
-            FloatRect contribution = ScrollableOverflowUtil.computeContribution(
-                new FloatPoint(x - paddingBoxInset.left, y - paddingBoxInset.top),
-                finalSize,
-                childOverflow.rect(),
-                itemBorder,
-                overflow,
-                absoluteContainer,
-                FloatRect.zero()
-            );
-            overflowRect = ScrollableOverflowUtil.union(overflowRect, contribution);
+            AlignItems alignSelf = AlignmentHelper.resolveSelfRelative(
+                AlignmentHelper.isUnset(childStyle.getAlignSelf())
+                    ? containerStyle.getAlignItems() : childStyle.getAlignSelf(),
+                layoutComputer.resolveDirection(child), direction, !isRow);
+            AlignItems alignKeyword = AlignmentHelper.keyword(alignSelf);
+            OutOfFlowLayout.Edge crossEdge = switch (alignKeyword == null ? AlignItems.NORMAL : alignKeyword) {
+                case CENTER -> OutOfFlowLayout.Edge.CENTER;
+                case START, BASELINE -> OutOfFlowLayout.Edge.of(false, crossIsRtl);
+                case END -> OutOfFlowLayout.Edge.of(true, crossIsRtl);
+                case FLEX_END -> OutOfFlowLayout.Edge.of(true, isWrapReverse ^ crossIsRtl);
+                default -> OutOfFlowLayout.Edge.of(false, isWrapReverse ^ crossIsRtl);
+            };
+            outOfFlow.layout(child, order,
+                new OutOfFlowLayout.StaticPosition(contentBoxInset.left, containerSize.width - contentBoxInset.right,
+                    isRow ? mainEdge : crossEdge, !isRow && AlignmentHelper.isSafe(alignSelf)),
+                new OutOfFlowLayout.StaticPosition(contentBoxInset.top, containerSize.height - contentBoxInset.bottom,
+                    isRow ? crossEdge : mainEdge, isRow && AlignmentHelper.isSafe(alignSelf)));
         }
-
-        return overflowRect;
+        return outOfFlow.scrollableOverflow();
     }
 
     /**
@@ -4194,121 +3988,6 @@ public class FlexboxComputer {
             ));
         }
         return result;
-    }
-
-    private FloatRect resolveMarginToOption(TaffyRect<LengthPercentageAuto> margin, float parentWidth) {
-        return new FloatRect(
-            margin.left.maybeResolve(parentWidth),
-            margin.right.maybeResolve(parentWidth),
-            margin.top.maybeResolve(parentWidth),
-            margin.bottom.maybeResolve(parentWidth)
-        );
-    }
-
-    private float computeAbsoluteMainOffset(float startMain, float endMain, FloatSize finalSize,
-                                            FloatSize containerSize, FloatRect border, FloatSize scrollbarGutter,
-                                            FloatRect contentBoxInset, FloatRect resolvedMargin,
-                                            JustifyContent justifyContent, boolean isRow,
-                                            boolean mainIsRtl, boolean mainAxisFlexStartReversed) {
-        float containerMain = isRow ? containerSize.width : containerSize.height;
-        float finalMain = isRow ? finalSize.width : finalSize.height;
-        float borderMainStart = isRow ? border.left : border.top;
-        float borderMainEnd = isRow ? border.right : border.bottom;
-        float scrollbarMain = isRow ? scrollbarGutter.width : scrollbarGutter.height;
-        float contentBoxMainStart = isRow ? contentBoxInset.left : contentBoxInset.top;
-        float contentBoxMainEnd = isRow ? contentBoxInset.right : contentBoxInset.bottom;
-        float marginMainStart = isRow ? resolvedMargin.left : resolvedMargin.top;
-        float marginMainEnd = isRow ? resolvedMargin.right : resolvedMargin.bottom;
-
-        if (!Float.isNaN(startMain)) {
-            return startMain + borderMainStart + marginMainStart;
-        } else if (!Float.isNaN(endMain)) {
-            return containerMain - borderMainEnd - scrollbarMain - finalMain - endMain - marginMainEnd;
-        } else {
-            // FL-23 (#1072) static position. `start`/`end` are writing-mode relative: they flip
-            // for RTL but not for reversed flex directions. `flex-start`/`flex-end`, the default
-            // `normal` and the `space-between`/`stretch` fallbacks are flex-relative.
-            float startPosition = contentBoxMainStart + marginMainStart;
-            float endPosition = containerMain - contentBoxMainEnd - finalMain - marginMainEnd;
-            JustifyContent configured = justifyContent != null ? justifyContent : JustifyContent.FLEX_START;
-            JustifyContent keyword = AlignmentHelper.keyword(configured);
-            if (keyword == JustifyContent.START || keyword == JustifyContent.END) {
-                boolean startSide = keyword == JustifyContent.START ? !mainIsRtl : mainIsRtl;
-                return startSide ? startPosition : endPosition;
-            }
-            if (keyword == JustifyContent.FLEX_END) {
-                return mainAxisFlexStartReversed ? startPosition : endPosition;
-            }
-            if (keyword == JustifyContent.CENTER
-                || keyword == JustifyContent.SPACE_AROUND
-                || keyword == JustifyContent.SPACE_EVENLY) {
-                return (containerMain + contentBoxMainStart - contentBoxMainEnd - finalMain
-                        + marginMainStart - marginMainEnd) / 2.0f;
-            }
-            // FLEX_START / NORMAL / STRETCH / SPACE_BETWEEN: flex-relative start. Stretch has no
-            // effect on the main axis of a flex container and space-between falls back to it.
-            return mainAxisFlexStartReversed ? endPosition : startPosition;
-        }
-    }
-
-    private float computeAbsoluteCrossOffset(float startCross, float endCross, FloatSize finalSize,
-                                             FloatSize containerSize, FloatRect border, FloatSize scrollbarGutter,
-                                             FloatRect contentBoxInset, FloatRect resolvedMargin,
-                                             AlignSelf alignSelf, boolean isRow,
-                                             boolean crossIsRtl, boolean crossAxisFlexStartReversed,
-                                             boolean overflows) {
-        float containerCross = isRow ? containerSize.height : containerSize.width;
-        float finalCross = isRow ? finalSize.height : finalSize.width;
-        float borderCrossStart = isRow ? border.top : border.left;
-        float borderCrossEnd = isRow ? border.bottom : border.right;
-        float scrollbarCross = isRow ? scrollbarGutter.height : scrollbarGutter.width;
-        float contentBoxCrossStart = isRow ? contentBoxInset.top : contentBoxInset.left;
-        float contentBoxCrossEnd = isRow ? contentBoxInset.bottom : contentBoxInset.right;
-        float marginCrossStart = isRow ? resolvedMargin.top : resolvedMargin.left;
-        float marginCrossEnd = isRow ? resolvedMargin.bottom : resolvedMargin.right;
-
-        if (!Float.isNaN(startCross)) {
-            return startCross + borderCrossStart + marginCrossStart;
-        } else if (!Float.isNaN(endCross)) {
-            return containerCross - borderCrossEnd - scrollbarCross - finalCross - endCross - marginCrossEnd;
-        } else {
-            // Use align-self to position. Stretch does not apply to absolutely positioned items.
-            //
-            // FL-22 (#958): resolve the `safe` overflow-position modifier first. A safe keyword
-            // whose item overflows the content box falls back to logical START; otherwise the
-            // modifier is dropped and the bare keyword is used.
-            //
-            // FL-23 (#1072): `start`/`end` (and `baseline`, whose static-position fallback is
-            // `start`) are writing-mode relative: they flip for RTL but not for `wrap-reverse`.
-            // `flex-start`/`flex-end` and the `stretch`/`normal` fallback are flex-relative.
-            AlignSelf crossKeyword = AlignmentHelper.resolveSelfSafety(alignSelf, overflows);
-            if (crossKeyword == AlignSelf.NORMAL) {
-                // `normal` behaves as `stretch` for flex items (upstream #1254); stretch does not
-                // apply to absolutely positioned items, hence the flex-relative start below.
-                crossKeyword = AlignSelf.STRETCH;
-            }
-            float startPosition = contentBoxCrossStart + marginCrossStart;
-            float endPosition = containerCross - contentBoxCrossEnd - finalCross - marginCrossEnd;
-            if (crossKeyword == AlignSelf.START || crossKeyword == AlignSelf.END
-                || crossKeyword == AlignSelf.BASELINE) {
-                boolean startSide = crossKeyword == AlignSelf.END ? crossIsRtl : !crossIsRtl;
-                return startSide ? startPosition : endPosition;
-            }
-            if (crossKeyword == AlignSelf.FLEX_END) {
-                return crossAxisFlexStartReversed ? startPosition : endPosition;
-            }
-            if (crossKeyword == AlignSelf.CENTER) {
-                return (containerCross + contentBoxCrossStart - contentBoxCrossEnd - finalCross
-                        + marginCrossStart - marginCrossEnd) / 2.0f;
-            }
-            if (crossKeyword == AlignSelf.SELF_START || crossKeyword == AlignSelf.SELF_END) {
-                // Self-relative resolution against the item's own writing mode is not wired into
-                // the absolute positioning path in this batch; keep the legacy start placement.
-                return startPosition;
-            }
-            // AUTO / STRETCH / FLEX_START: flex-relative start.
-            return crossAxisFlexStartReversed ? endPosition : startPosition;
-        }
     }
 
     // Helper methods

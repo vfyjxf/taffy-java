@@ -1096,7 +1096,7 @@ public class TaffyTree {
      *
      * <p>Returns {@code null} when the node does not exist, when its current display is not
      * {@link TaffyDisplay#GRID}, and when a grid node has not gone through the grid layout path
-     * yet. Notably, this port dispatches a childless node to the measured-leaf path, so a grid
+     * yet or is hidden. Notably, this port dispatches a childless node to the measured-leaf path, so a grid
      * container with no children has no detailed information. A non-grid node returns
      * {@code null} rather than an empty value object: there is no axis or item information to
      * report, and callers must be able to distinguish "not a grid" from "a grid that has not been
@@ -1828,16 +1828,9 @@ public class TaffyTree {
         }
     }
 
-    /**
-     * Round to nearest integer, with ties rounding away from zero (matches Rust's f32::round()).
-     * This differs from Java's Math.round() which rounds ties towards positive infinity.
-     */
+    /** Rounds to the nearest integer. Ties round up, so that a box keeps its size on both sides of the origin. */
     private static float round(float value) {
-        if (value >= 0) {
-            return (float) Math.floor(value + 0.5);
-        } else {
-            return (float) Math.ceil(value - 0.5);
-        }
+        return (float) Math.floor(value + 0.5);
     }
 
     /** Rounds each scrollable-overflow edge, keeping the reversed-origin flags (SO-01). */
@@ -1933,9 +1926,7 @@ public class TaffyTree {
      * <p>A {@code null} unrounded overflow is replaced by the shared
      * {@link ScrollableOverflow#ZERO} placeholder, which {@code Layout}'s scroll accessors recognise
      * by identity. A computed rectangle is always installed as a freshly built instance, so a stored
-     * placeholder never matches it. Edge bits are compared with {@link #round(float)}, which agrees
-     * with {@link ScrollableOverflow#round()} for every edge except one that is exactly {@code -0.0}:
-     * there the rebuild path is kept so the sign survives rounding (upstream #1372).</p>
+     * placeholder never matches it.</p>
      */
     private static boolean overflowMatchesRounded(ScrollableOverflow stored, ScrollableOverflow unrounded) {
         if (unrounded == null) {
@@ -1944,10 +1935,10 @@ public class TaffyTree {
         if (!hasComputedScrollableOverflow(stored)) {
             return false;
         }
-        return sameBits(stored.left(), round(unrounded.left()))
-            && sameBits(stored.right(), round(unrounded.right()))
-            && sameBits(stored.top(), round(unrounded.top()))
-            && sameBits(stored.bottom(), round(unrounded.bottom()))
+        return sameBits(stored.left(), ScrollableOverflow.roundEdge(unrounded.left()))
+            && sameBits(stored.right(), ScrollableOverflow.roundEdge(unrounded.right()))
+            && sameBits(stored.top(), ScrollableOverflow.roundEdge(unrounded.top()))
+            && sameBits(stored.bottom(), ScrollableOverflow.roundEdge(unrounded.bottom()))
             && stored.reversedX() == unrounded.reversedX()
             && stored.reversedY() == unrounded.reversedY();
     }

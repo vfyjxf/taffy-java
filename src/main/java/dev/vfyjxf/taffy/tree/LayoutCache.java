@@ -12,14 +12,14 @@ import dev.vfyjxf.taffy.style.TaffyDirection;
  * <p>The cache is keyed on the {@link LayoutInput} of the layout pass (BL-04): the known
  * dimensions, the available space, the parent size and the {@link RunMode}, plus a cache-wide
  * mode made of the {@link SizingMode} and the vertical margin collapsibility (CR-03). In an axis
- * with a known dimension only that dimension is part of the key, so a change of the available
- * space in a known axis does not miss the cache (CR-01). The requested {@link RequestedAxis} is
- * not part of the key yet because this port always requests {@link RequestedAxis#BOTH}.
+ * with a known dimension only that dimension (and whether it is definite) is part of the key, so a
+ * change of the available space in a known axis does not miss the cache (CR-01). A size that was
+ * measured for one axis only answers requests for that axis.
  *
  * <p>Measure entries only keep the outer size of the result, and a cache hit reconstructs a
  * {@link LayoutOutput} with {@link LayoutOutput#fromOuterSize(FloatSize)}. That reconstruction
- * drops the margin-collapse metadata, so measure results that carry such metadata (or that were
- * computed while vertical margins were collapsible) are not cached (CR-02).
+ * drops the margin-collapse metadata, so measure results that carry such metadata are not cached
+ * (CR-02).
  *
  * <p>The resolved text direction is a further cache-wide part of the key. {@code direction:
  * inherit} is resolved from the ancestors, so it is not a component of the {@link LayoutInput}
@@ -185,10 +185,8 @@ public final class LayoutCache {
      *
      * <p>Both axes and both parent dimensions are part of the key. Upstream taffy (#911)
      * deliberately compares only the x-axis parent size for measure entries as a performance
-     * trade-off ("not fully correct"). This port keys on both axes, because its
-     * {@link LayoutInput} has no {@code known_dimensions_are_definite} component and percentage
-     * sizes can depend on the parent height. The extra misses can be narrowed when that
-     * component is added.
+     * trade-off ("not fully correct"). This port keys on both axes, because percentage sizes can
+     * depend on the parent height.
      */
     private static final class CacheEntry<T> {
         /** Exact key of the horizontal axis, see {@link #axisKey}. */
@@ -203,15 +201,19 @@ public final class LayoutCache {
          * fingerprints are re-validated against the packed key.
          */
         private int keyHash;
+        /** The axes for which a measured size is valid. */
+        private RequestedAxis axis;
         /** Whether the entry currently holds a result; clearing a cache invalidates without deallocating. */
         private boolean valid;
         private T content;
 
-        private void set(long axisKeyWidth, long axisKeyHeight, long parentKey, int keyHash, T content) {
+        private void set(long axisKeyWidth, long axisKeyHeight, long parentKey, int keyHash,
+                         RequestedAxis axis, T content) {
             this.axisKeyWidth = axisKeyWidth;
             this.axisKeyHeight = axisKeyHeight;
             this.parentKey = parentKey;
             this.keyHash = keyHash;
+            this.axis = axis;
             this.valid = true;
             this.content = content;
         }
@@ -226,6 +228,10 @@ public final class LayoutCache {
             return this.axisKeyWidth == axisKeyWidth
                 && this.axisKeyHeight == axisKeyHeight
                 && this.parentKey == parentKey;
+        }
+
+        private boolean isValidFor(RequestedAxis requested) {
+            return axis == RequestedAxis.BOTH || axis == requested;
         }
 
         private void invalidate() {
@@ -347,8 +353,8 @@ public final class LayoutCache {
         FloatSize known = inputs.knownDimensions();
         TaffySize<AvailableSpace> availableSpace = inputs.availableSpace();
         return entry.matches(
-                axisKey(known.width, availableSpace.width),
-                axisKey(known.height, availableSpace.height),
+                axisKey(known.width, inputs.widthIsDefinite(), availableSpace.width),
+                axisKey(known.height, inputs.heightIsDefinite(), availableSpace.height),
                 parentKey(inputs.parentSize()))
             ? entry.content
             : null;
@@ -362,15 +368,15 @@ public final class LayoutCache {
         FloatSize known = inputs.knownDimensions();
         TaffySize<AvailableSpace> availableSpace = inputs.availableSpace();
         FloatSize parent = inputs.parentSize();
-        long axisKeyWidth = axisKey(known.width, availableSpace.width);
-        long axisKeyHeight = axisKey(known.height, availableSpace.height);
+        long axisKeyWidth = axisKey(known.width, inputs.widthIsDefinite(), availableSpace.width);
+        long axisKeyHeight = axisKey(known.height, inputs.heightIsDefinite(), availableSpace.height);
         long parentKey = parentKey(parent);
         int keyHash = keyHash(axisKeyWidth, axisKeyHeight, parentKey);
 
         int last = lastMeasureEntry;
         if (last >= 0) {
             CacheEntry<FloatSize> entry = measureEntries[last];
-            if (entry != null && entry.valid && entry.keyHash == keyHash
+            if (entry != null && entry.valid && entry.keyHash == keyHash && entry.isValidFor(inputs.axis())
                 && entry.matches(axisKeyWidth, axisKeyHeight, parentKey)) {
                 recentlyUsedEntries |= 1 << last;
                 return LayoutOutput.fromOuterSize(entry.content);
@@ -385,7 +391,7 @@ public final class LayoutCache {
             if (entry == null || !entry.valid || entry.keyHash != keyHash) {
                 continue;
             }
-            if (entry.matches(axisKeyWidth, axisKeyHeight, parentKey)) {
+            if (entry.isValidFor(inputs.axis()) && entry.matches(axisKeyWidth, axisKeyHeight, parentKey)) {
                 // Mark the entry as used so that the clock does not evict a hot entry.
                 recentlyUsedEntries |= 1 << i;
                 lastMeasureEntry = i;
@@ -450,8 +456,8 @@ public final class LayoutCache {
         FloatSize known = inputs.knownDimensions();
         TaffySize<AvailableSpace> availableSpace = inputs.availableSpace();
         FloatSize parent = inputs.parentSize();
-        long axisKeyWidth = axisKey(known.width, availableSpace.width);
-        long axisKeyHeight = axisKey(known.height, availableSpace.height);
+        long axisKeyWidth = axisKey(known.width, inputs.widthIsDefinite(), availableSpace.width);
+        long axisKeyHeight = axisKey(known.height, inputs.heightIsDefinite(), availableSpace.height);
         long parentKey = parentKey(parent);
         int keyHash = keyHash(axisKeyWidth, axisKeyHeight, parentKey);
 
@@ -462,7 +468,7 @@ public final class LayoutCache {
                 entry = new CacheEntry<>();
                 finalLayoutEntry = entry;
             }
-            entry.set(axisKeyWidth, axisKeyHeight, parentKey, keyHash, layoutOutput);
+            entry.set(axisKeyWidth, axisKeyHeight, parentKey, keyHash, RequestedAxis.BOTH, layoutOutput);
             // An ordinary store never carries the same-BFC reuse permission; the dedicated
             // storeContextFreeFinalEntry below is the only path that grants it.
             finalEntryContextFree = false;
@@ -471,7 +477,7 @@ public final class LayoutCache {
         }
 
         // RunMode.COMPUTE_SIZE
-        if (carriesMarginCollapseMetadata(inputs, layoutOutput)) {
+        if (carriesMarginCollapseMetadata(layoutOutput)) {
             return;
         }
 
@@ -481,7 +487,7 @@ public final class LayoutCache {
         // Update a matching entry in place if there is one.
         for (int i = 0; i < CACHE_SIZE; i++) {
             CacheEntry<FloatSize> entry = measureEntries[i];
-            if (entry != null && entry.valid && entry.keyHash == keyHash
+            if (entry != null && entry.valid && entry.keyHash == keyHash && entry.axis == inputs.axis()
                 && entry.matches(axisKeyWidth, axisKeyHeight, parentKey)) {
                 entry.content = content;
                 recentlyUsedEntries |= 1 << i;
@@ -511,7 +517,7 @@ public final class LayoutCache {
             // A shell retained across clear(): reusing it keeps cold layouts allocation-free.
             measureEntryCount++;
         }
-        entry.set(axisKeyWidth, axisKeyHeight, parentKey, keyHash, content);
+        entry.set(axisKeyWidth, axisKeyHeight, parentKey, keyHash, inputs.axis(), content);
         lastMeasureEntry = entryIndex;
         recentlyUsedEntries |= 1 << entryIndex;
         nextMeasureEntry++;
@@ -555,28 +561,22 @@ public final class LayoutCache {
      * {@code bottomMargin} and {@code marginsCanCollapseThrough} (CR-02). Results carrying any of
      * those values are therefore not cached.
      *
-     * <p>This port cannot read the values of a {@link CollapsibleMarginSet} (it has no value
-     * equality), so any set other than the shared {@link CollapsibleMarginSet#ZERO} instance is
-     * treated as metadata. TODO(CR-02): give CollapsibleMarginSet value equality and compare
-     * against {@link CollapsibleMarginSet#ZERO} instead; that file is outside this task's scope.
-     * Additionally the block layout drops its margin sets before a
-     * {@code COMPUTE_SIZE} result leaves {@link BlockComputer}, so a measure computed while the
-     * vertical margins are collapsible is refused as well; that is the reachable case here.
+     * <p>{@link CollapsibleMarginSet} has no value equality, so any set other than the shared
+     * {@link CollapsibleMarginSet#ZERO} instance is treated as metadata.
      */
-    private static boolean carriesMarginCollapseMetadata(LayoutInput inputs, LayoutOutput layoutOutput) {
-        if (layoutOutput.marginsCanCollapseThrough()) {
-            return true;
-        }
-        if (layoutOutput.topMargin() != CollapsibleMarginSet.ZERO
-            || layoutOutput.bottomMargin() != CollapsibleMarginSet.ZERO) {
-            return true;
-        }
-        TaffyLine<Boolean> collapsible = inputs.verticalMarginsAreCollapsible();
-        return collapsible != null && (Boolean.TRUE.equals(collapsible.start) || Boolean.TRUE.equals(collapsible.end));
+    private static boolean carriesMarginCollapseMetadata(LayoutOutput layoutOutput) {
+        return layoutOutput.marginsCanCollapseThrough()
+            || layoutOutput.topMargin() != CollapsibleMarginSet.ZERO
+            || layoutOutput.bottomMargin() != CollapsibleMarginSet.ZERO;
     }
 
     /** Set in a packed axis key when the axis carries a known dimension. */
     private static final long KNOWN_AXIS_BIT = 1L << 63;
+    /**
+     * Set together with {@link #KNOWN_AXIS_BIT} when the known dimension is not definite. Shares
+     * its bit with the available-space type, which a known axis does not store.
+     */
+    private static final long INDEFINITE_KNOWN_AXIS_BIT = 1L << 62;
     /** Shift of the available-space type in a packed axis key without a known dimension. */
     private static final int AVAILABLE_SPACE_TYPE_SHIFT = 61;
     private static final long AVAILABLE_SPACE_DEFINITE = 0b00L << AVAILABLE_SPACE_TYPE_SHIFT;
@@ -591,9 +591,10 @@ public final class LayoutCache {
      * Packs one axis of the cache key into an exact 64-bit key.
      *
      * <p>A known dimension sets {@link #KNOWN_AXIS_BIT} and stores its
-     * {@link Float#floatToIntBits} value; the available space is then ignored (CR-01). Without a
-     * known dimension the key stores the available-space type and, for a definite space, its
-     * value bits. A {@code null} available space gets a type of its own: the previous
+     * {@link Float#floatToIntBits} value; the available space is then ignored (CR-01). An
+     * indefinite known dimension also sets {@link #INDEFINITE_KNOWN_AXIS_BIT}, because percentages
+     * inside the node then resolve differently for the same size. Without a known dimension the
+     * key stores the available-space type and, for a definite space, its value bits. A {@code null} available space gets a type of its own: the previous
      * field-by-field comparison compared two {@code null}s as equal and every other pair as
      * unequal, which the type code reproduces exactly. {@code floatToIntBits} canonicalizes
      * NaNs, so every NaN still compares equal, while {@code -0.0f} and {@code 0.0f} still
@@ -602,9 +603,11 @@ public final class LayoutCache {
      * <p>Every bit of the compared values is retained, so this is an exact key and not a hash:
      * equal keys mean equal inputs, and no collision can turn a miss into a hit.
      */
-    private static long axisKey(float knownDimension, AvailableSpace availableSpace) {
+    static long axisKey(float knownDimension, boolean isDefinite, AvailableSpace availableSpace) {
         if (!Float.isNaN(knownDimension)) {
-            return KNOWN_AXIS_BIT | (Float.floatToIntBits(knownDimension) & AXIS_VALUE_MASK);
+            return KNOWN_AXIS_BIT
+                | (isDefinite ? 0L : INDEFINITE_KNOWN_AXIS_BIT)
+                | (Float.floatToIntBits(knownDimension) & AXIS_VALUE_MASK);
         }
         if (availableSpace == null) {
             return AVAILABLE_SPACE_NULL;
@@ -638,17 +641,6 @@ public final class LayoutCache {
         hash *= 0xFF51AFD7ED558CCDL;
         hash ^= hash >>> 29;
         return (int) (hash ^ (hash >>> 32));
-    }
-
-    /**
-     * Fingerprint of a key still given as its raw fields; equivalent to packing it first and
-     * hashing the packed words.
-     */
-    private static int keyHash(FloatSize known, TaffySize<AvailableSpace> availableSpace, FloatSize parent) {
-        return keyHash(
-            axisKey(known.width, availableSpace.width),
-            axisKey(known.height, availableSpace.height),
-            parentKey(parent));
     }
 
     /**

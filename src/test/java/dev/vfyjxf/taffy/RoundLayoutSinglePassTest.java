@@ -108,7 +108,7 @@ public class RoundLayoutSinglePassTest {
         Layout rounded = tree.getLayout(root);
         assertEquals(3, rounded.order(), "order is carried through");
         assertEquals(0f, rounded.location().x, 0f, "NaN location becomes 0");
-        assertEquals(2f, rounded.location().y, 0f, "round(1.5) ties away from zero");
+        assertEquals(2f, rounded.location().y, 0f, "round(1.5) ties up");
         assertEquals(11f, rounded.size().width, 0f, "width = round(10.5)");
         assertEquals(2f, rounded.size().height, 0f, "height = round(3.75) - round(1.5)");
         assertEquals(0f, rounded.contentSize().width, 0f, "NaN content width becomes 0");
@@ -120,20 +120,20 @@ public class RoundLayoutSinglePassTest {
         FloatRect overflow = rounded.scrollableOverflow().rect();
         assertEquals(2f, overflow.left, 0f, "overflow left");
         assertEquals(3f, overflow.right, 0f, "overflow right");
-        assertEquals(-2f, overflow.top, 0f, "overflow top");
-        assertEquals(-3f, overflow.bottom, 0f, "overflow bottom");
+        assertEquals(-1f, overflow.top, 0f, "overflow top");
+        assertEquals(-2f, overflow.bottom, 0f, "overflow bottom");
         assertTrue(rounded.scrollableOverflow().reversedX(), "reversedX flag kept");
         assertFalse(rounded.scrollableOverflow().reversedY(), "reversedY flag kept");
 
         assertEquals(0f, rounded.border().left, 0f, "NaN border edge becomes 0");
         assertEquals(2f, rounded.border().right, 0f, "border right");
         assertEquals(3f, rounded.border().top, 0f, "border top");
-        assertEquals(-2f, rounded.border().bottom, 0f, "border bottom");
+        assertEquals(-1f, rounded.border().bottom, 0f, "border bottom");
 
         assertEquals(1f, rounded.padding().left, 0f, "padding left");
-        assertEquals(-1f, rounded.padding().right, 0f, "padding right");
+        assertEquals(0f, rounded.padding().right, 0f, "padding right");
         assertEquals(3f, rounded.padding().top, 0f, "padding top");
-        assertEquals(-3f, rounded.padding().bottom, 0f, "padding bottom");
+        assertEquals(-2f, rounded.padding().bottom, 0f, "padding bottom");
     }
 
     @Test

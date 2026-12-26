@@ -22,7 +22,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -333,9 +332,9 @@ public class LayoutCachePackedKeyP17Test {
     }
 
     private static int keyHashOf(LayoutInput input) throws Exception {
-        Method method = LayoutCache.class.getDeclaredMethod(
-            "keyHash", FloatSize.class, TaffySize.class, FloatSize.class);
-        method.setAccessible(true);
-        return (int) method.invoke(null, input.knownDimensions(), input.availableSpace(), input.parentSize());
+        Object entry = finalLayoutEntry(cacheWith(input));
+        Field field = entry.getClass().getDeclaredField("keyHash");
+        field.setAccessible(true);
+        return field.getInt(entry);
     }
 }

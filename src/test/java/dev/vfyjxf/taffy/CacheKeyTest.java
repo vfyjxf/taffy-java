@@ -221,17 +221,26 @@ public class CacheKeyTest {
     }
 
     @Test
-    @DisplayName("measure_with_collapsible_vertical_margins_is_not_cached")
-    void measureWithCollapsibleVerticalMarginsIsNotCached() {
+    @DisplayName("measure_of_one_axis_only_answers_that_axis")
+    void measureOfOneAxisOnlyAnswersThatAxis() {
         LayoutCache cache = new LayoutCache();
-        LayoutInput measure = input(RunMode.COMPUTE_SIZE, FloatSize.none(), FloatSize.none(), MAX_CONTENT,
-            SizingMode.INHERENT_SIZE, TaffyLine.TRUE);
+        LayoutInput both = computeSize(FloatSize.none(), FloatSize.none(), MAX_CONTENT);
+        LayoutInput width = withAxis(both, RequestedAxis.HORIZONTAL);
+        LayoutInput height = withAxis(both, RequestedAxis.VERTICAL);
 
-        cache.store(measure, output(10f, 10f));
+        cache.store(width, output(10f, 0f));
+        assertEquals(10f, cache.get(width).size().width);
+        assertNull(cache.get(height));
+        assertNull(cache.get(both));
 
-        assertNull(cache.get(measure),
-            "a measure computed with collapsible vertical margins carries metadata the cache cannot rebuild");
-        assertTrue(cache.isEmpty());
+        cache.store(both, output(10f, 20f));
+        assertEquals(20f, cache.get(height).size().height);
+        assertEquals(20f, cache.get(both).size().height);
+    }
+
+    private static LayoutInput withAxis(LayoutInput input, RequestedAxis axis) {
+        return new LayoutInput(input.runMode(), input.sizingMode(), axis, input.knownDimensions(),
+            input.parentSize(), input.availableSpace(), input.verticalMarginsAreCollapsible());
     }
 
     @Test

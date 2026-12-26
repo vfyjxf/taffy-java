@@ -165,6 +165,12 @@ public record LayoutOutput(
         return fromSizes(size, FloatSize.zero());
     }
 
+    /** Returns this output for a box that has no baseline, because of layout containment for example. */
+    LayoutOutput withoutBaselines() {
+        return new LayoutOutput(size, contentSize, scrollableOverflow, new FloatPoint(Float.NaN, Float.NaN),
+            Baselines.NONE, topMargin, bottomMargin, marginsCanCollapseThrough);
+    }
+
     @Override
     public String toString() {
         return "LayoutOutput{size=" + size + ", contentSize=" + contentSize + "}";

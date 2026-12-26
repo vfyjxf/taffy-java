@@ -13,7 +13,6 @@ import dev.vfyjxf.taffy.style.AvailableSpace;
 import dev.vfyjxf.taffy.style.BoxGenerationMode;
 import dev.vfyjxf.taffy.style.BoxSizing;
 import dev.vfyjxf.taffy.style.Clear;
-import dev.vfyjxf.taffy.style.Contain;
 import dev.vfyjxf.taffy.style.TaffyDimension;
 import dev.vfyjxf.taffy.style.TaffyFloat;
 import dev.vfyjxf.taffy.style.TaffyDirection;
@@ -54,6 +53,9 @@ public class BlockComputer {
      * ever read, never mutated: the adjusted sizes built from it are fresh values.
      */
     private static final FloatSize ZERO_SIZE = new FloatSize(0f, 0f);
+
+    /** A shared zero offset. Only ever read. */
+    private static final FloatPoint ZERO_POINT = new FloatPoint(0f, 0f);
 
     /**
      * A shared all-zero rectangle, used by an item whose padding or border resolves to zero on
@@ -179,13 +181,8 @@ public class BlockComputer {
         FloatRect padding;
         FloatRect border;
         FloatSize paddingBorderSum;
-        /**
-         * The child's static-position point. Only an out-of-flow child needs one (its containing
-         * block's inline static-position rectangle plus the hypothetical block position); an
-         * in-flow child shares the read-only zero because nothing reads it there. Filled in by
-         * {@link #performFinalLayoutOnChildren}.
-         */
-        FloatPoint staticPosition;
+        /** Where an out-of-flow child would have been placed in the block axis if it were in flow. */
+        float staticY;
         boolean canBeCollapsedThrough;
         /**
          * The item's raw {@code justify-self} value; {@link AlignItems#AUTO} is the legacy
@@ -199,20 +196,6 @@ public class BlockComputer {
          * out-of-flow child, so an unset value behaves as {@code normal}. Upstream #1206.
          */
         AlignItems alignSelf;
-        /**
-         * Resolved inline-axis self alignment of an out-of-flow child ({@code null} = normal),
-         * captured when the child's static position is generated. Upstream #1206.
-         */
-        AlignItems staticAlignX;
-        /** Resolved block-axis self alignment of an out-of-flow child ({@code null} = normal). */
-        AlignItems staticAlignY;
-        /**
-         * The inline-axis static-position rectangle of an out-of-flow child, in this container's
-         * border-box frame: it spans the container's content box
-         * (css-position-3 static-position rectangle).
-         */
-        float staticAreaStartX;
-        float staticAreaEndX;
         /**
          * The item's resolved direction ({@code INHERIT} already resolved through the parent
          * chain), used to resolve {@code self-start}/{@code self-end} in the inline axis.
@@ -232,16 +215,10 @@ public class BlockComputer {
          */
         TaffyFloat floatStyle = TaffyFloat.NONE;
         /**
-         * The child's display type, used to decide whether it participates in the parent's
-         * block formatting context or establishes its own.
+         * Whether the child shares the block formatting context of its container. Its floats then affect the boxes
+         * after it, and its margins collapse with those around it, while any other child avoids floats as a whole.
          */
-        TaffyDisplay display = TaffyDisplay.BLOCK;
-        /**
-         * The child's CSS contain flags. Layout and paint containment make the child establish an
-         * independent formatting context, so its floats stay inside it, external floats are only
-         * avoided (never entered) and its margins never collapse through the parent's edges.
-         */
-        Contain contain = Contain.NONE;
+        boolean isInSameBfc;
         /**
          * The child's CSS {@code clear} value. Floats pass it to the placement algorithm; normal
          * in-flow boxes use it to move below cleared floats.
@@ -419,8 +396,7 @@ public class BlockComputer {
         float contentHeight, CollapsibleMarginSet firstChildTopMarginSet,
         CollapsibleMarginSet lastChildBottomMarginSet,
         boolean allChildrenCanBeCollapsedThrough,
-        float firstBaseline,
-        float floatContentContribution
+        float firstBaseline
     ) {}
 
     /**
@@ -440,13 +416,6 @@ public class BlockComputer {
     public LayoutOutput compute(
         NodeId node, LayoutInput inputs, TaffyStyle style, BlockContext inheritedContext) {
         TaffyTree tree = layoutComputer.getTree();
-        // The tree root is the initial formatting context root (CSS2 §9.4.1): its own floats
-        // contribute to its auto height. This is deliberately separate from the BFC/margin
-        // collapse decision below so ordinary blocks keep their existing behavior.
-        boolean isTreeRoot = tree.getParent(node) == null;
-        // A box laid out as a float establishes its own BFC even when its display is BLOCK. The
-        // flag is passed through BlockContext by the parent's float branch.
-        boolean laidOutAsFloat = inheritedContext != null && inheritedContext.isFloatBfcRoot();
         FloatSize knownDimensions = inputs.knownDimensions();
         FloatSize parentSize = inputs.parentSize();
         TaffySize<AvailableSpace> availableSpace = inputs.availableSpace();
@@ -460,15 +429,13 @@ public class BlockComputer {
         // Scrollbar gutter calculation - axes are transposed
         TaffyPoint<Overflow> overflow = style.getOverflow();
         float scrollbarWidth = style.getScrollbarWidth();
-        float scrollbarGutterRight = overflow.y == Overflow.SCROLL ? scrollbarWidth : 0f;
+        float scrollbarGutterInline = overflow.y == Overflow.SCROLL ? scrollbarWidth : 0f;
         float scrollbarGutterBottom = overflow.x == Overflow.SCROLL ? scrollbarWidth : 0f;
-        FloatRect scrollbarGutter = new FloatRect(0f, scrollbarGutterRight, 0f, scrollbarGutterBottom);
-
-        // Layout and paint containment: both make this box establish an independent formatting
-        // context (the same layout effect as display: flow-root), while layout containment
-        // additionally suppresses the box's baseline. Size/inline-size containment have no layout
-        // effect (upstream #1128 does not implement size containment). Upstream #1128.
-        Contain contain = style.getContain();
+        TaffyDirection direction = layoutComputer.resolveDirection(node);
+        // The scrollbar of a right-to-left container is on its left.
+        FloatRect scrollbarGutter = direction.isRtl()
+            ? new FloatRect(scrollbarGutterInline, 0f, 0f, scrollbarGutterBottom)
+            : new FloatRect(0f, scrollbarGutterInline, 0f, scrollbarGutterBottom);
 
         FloatSize paddingBorderSize = new FloatSize(
             padding.left + padding.right + border.left + border.right,
@@ -496,22 +463,8 @@ public class BlockComputer {
         FloatSize size = Resolve.maybeResolveSize(style.getMaxSize(), parentSize);
         FloatSize maxSize = maybeAdd(size, boxSizingAdjustment);
 
-        // A `display: flow-root` box always establishes a new block formatting context, and a
-        // scroll container (including `overflow: hidden`) does too. The parts of that behaviour
-        // this port now expresses are margin isolation and containing the container's own floats
-        // (its auto height grows to the floats' bottom edge, upstream #1384). Avoiding a sibling's
-        // floats still uses this container's own local context only; sharing one context across a
-        // nested formatting context needs the layout-computer entry point to carry it (TODO).
-        // BK-17 / upstream #997 (10004cea); float containment / #866 / #1384.
-        boolean establishesNewBlockFormattingContext =
-            style.getDisplay() == TaffyDisplay.FLOW_ROOT ||
-            style.getOverflow().x.isScrollContainer() ||
-            style.getOverflow().y.isScrollContainer() ||
-            contain.establishesIndependentFormattingContext() ||
-            laidOutAsFloat;
-        // Only a BFC root (or the initial tree-root formatting context) contains its floats in
-        // its auto height; a plain nested block keeps ignoring them.
-        boolean containsFloats = establishesNewBlockFormattingContext || isTreeRoot;
+        boolean establishesNewBlockFormattingContext = establishesBlockFormattingContext(style);
+        boolean isBfcRoot = establishesNewBlockFormattingContext || inheritedContext == null;
 
         // Determine margin collapsing behaviour.
         //
@@ -527,8 +480,6 @@ public class BlockComputer {
         boolean childrenMarginsAdjoinOwnEdgesStart =
             verticalMarginsAreCollapsible.start &&
             !establishesNewBlockFormattingContext &&
-            !style.getOverflow().x.isScrollContainer() &&
-            !style.getOverflow().y.isScrollContainer() &&
             !style.getPosition().isOutOfFlow() &&
             padding.top == 0 &&
             border.top == 0;
@@ -536,8 +487,6 @@ public class BlockComputer {
         boolean childrenMarginsAdjoinOwnEdgesEnd =
             verticalMarginsAreCollapsible.end &&
             !establishesNewBlockFormattingContext &&
-            !style.getOverflow().x.isScrollContainer() &&
-            !style.getOverflow().y.isScrollContainer() &&
             !style.getPosition().isOutOfFlow() &&
             padding.bottom == 0 &&
             border.bottom == 0;
@@ -550,14 +499,8 @@ public class BlockComputer {
             childrenMarginsAdjoinOwnEdgesEnd && Float.isNaN(sizeStyle.height)
         );
 
-        // `!style.isBlock()` is the "does this box participate in its parent's block formatting
-        // context?" test, not "is this block layout?": flow-root is laid out by this class but is
-        // NOT part of the parent's BFC, so its own margins never collapse through it (upstream
-        // #997 keeps is_block false for flow-root for exactly this reason). BK-17.
         boolean hasStylesPreventingBeingCollapsedThrough =
-            !style.isBlock() ||
-            style.getOverflow().x.isScrollContainer() ||
-            style.getOverflow().y.isScrollContainer() ||
+            isBfcRoot ||
             style.getPosition().isOutOfFlow() ||
             (!Float.isNaN(style.getAspectRatio())) ||
             padding.top > 0 ||
@@ -584,11 +527,17 @@ public class BlockComputer {
         );
         styledBasedKnownDimensions = maybeMax(styledBasedKnownDimensions, paddingBorderSize);
 
+        boolean onlyWidthIsRequested =
+            runMode == RunMode.COMPUTE_SIZE && inputs.axis() == RequestedAxis.HORIZONTAL;
+
         // Short-circuit if size is known and we're only computing size
         if (runMode == RunMode.COMPUTE_SIZE &&
             !Float.isNaN(styledBasedKnownDimensions.width) &&
             !Float.isNaN(styledBasedKnownDimensions.height)) {
             return LayoutOutput.fromOuterSize(styledBasedKnownDimensions);
+        }
+        if (onlyWidthIsRequested && !Float.isNaN(styledBasedKnownDimensions.width)) {
+            return LayoutOutput.fromOuterSize(new FloatSize(styledBasedKnownDimensions.width, 0f));
         }
 
         // css-sizing-4 automatic minimum size: an aspect-ratio box is floored in an axis by its
@@ -611,13 +560,11 @@ public class BlockComputer {
         // Upstream #965 (8609e92f) applies this transfer to the incoming known dimensions with no
         // RunMode special case: it assumes a parent fills an axis only for a real constraint. This
         // port deliberately keeps the `RunMode.PERFORM_LAYOUT` gate as a documented deviation
-        // because BL-01/FL-15 (`knownDimensionsAreDefinite`, upstream #1003) is not ported yet:
-        // Java's flex measurement hands a definite cross size to the block child during
+        // because Java's flex measurement hands a definite cross size to the block child during
         // COMPUTE_SIZE, and an ungated transfer then derives the main size (50 for a 100px cross
         // size at ratio 2) instead of leaving the content-based size the browser's automatic
         // minimum needs. Without the gate 14 generated WPT fixtures regress (flex_aspect_ratio
-        // 002/004/038/049/050/051/052, border-box and content-box each). The gate can be removed
-        // once FL-15/BL-01 can distinguish a definite known size from a measurement probe; the
+        // 002/004/038/049/050/051/052, border-box and content-box each). The
         // gated-height-only test in BlockResidualP8Test pins the current split.
         //
         // Within a final layout only a newly-filled axis is adopted; a known axis is left exactly
@@ -659,13 +606,12 @@ public class BlockComputer {
                                       + scrollbarGutter.top + scrollbarGutter.bottom;
         FloatSize containerContentBoxSize = new FloatSize(
             !Float.isNaN(styledBasedKnownDimensions.width) ? styledBasedKnownDimensions.width - contentBoxInsetWidth : NaN,
-            !Float.isNaN(styledBasedKnownDimensions.height) ? styledBasedKnownDimensions.height - contentBoxInsetHeight : NaN
+            // A height the parent measured from this box's content is no percentage basis for the
+            // children (BL-01 / upstream #1003).
+            !Float.isNaN(styledBasedKnownDimensions.height) && inputs.heightIsDefinite()
+            ? styledBasedKnownDimensions.height - contentBoxInsetHeight
+            : NaN
         );
-
-        // The container's own resolved direction. A child inherits it unless the child's style
-        // sets a direction of its own, so the item list needs this value to resolve the (default)
-        // inherited case without walking the parent chain once per child.
-        TaffyDirection direction = layoutComputer.resolveDirection(node);
 
         // Generate item list
         List<BlockItem> items = generateItemList(node, containerContentBoxSize, direction);
@@ -707,6 +653,9 @@ public class BlockComputer {
         if (runMode == RunMode.COMPUTE_SIZE && !Float.isNaN(styledBasedKnownDimensions.height)) {
             return LayoutOutput.fromOuterSize(new FloatSize(containerOuterWidth, styledBasedKnownDimensions.height));
         }
+        if (onlyWidthIsRequested) {
+            return LayoutOutput.fromOuterSize(new FloatSize(containerOuterWidth, 0f));
+        }
 
         // The percentage resolution height is this container's height basis for its children:
         // their percentage heights and percentage vertical insets only resolve when it is
@@ -718,9 +667,8 @@ public class BlockComputer {
         // ignored, so they cannot be a percentage basis either.
         // BK-08 / upstream #1122 (f1a03062).
         float containerPercentageResolutionHeight;
-        if (!Float.isNaN(knownDimensions.height)) {
-            // A height resolved by the parent (e.g. a definitively sized containing block) is
-            // the basis, matching upstream's known_dimensions_are_definite gate.
+        if (!Float.isNaN(knownDimensions.height) && inputs.heightIsDefinite()) {
+            // A definite height resolved by the parent is the basis.
             containerPercentageResolutionHeight = knownDimensions.height;
         } else if (inputs.sizingMode() == SizingMode.INHERENT_SIZE) {
             containerPercentageResolutionHeight = TaffyMath.maybeMax(sizeStyle.height, minSize.height);
@@ -745,21 +693,9 @@ public class BlockComputer {
             resolvedPadding.bottom + resolvedBorder.bottom + scrollbarGutter.bottom
         );
 
-        // Select or create the block formatting context. A nested ordinary block reuses the
-        // parent's BFC (so its floats are visible to later ancestors' siblings); flow-root and
-        // scroll containers always start a fresh one. The root context's width is the BFC's
-        // border-box width; content-box insets make float placement respect the root's padding.
-        BlockContext blockContext;
-        if (inheritedContext == null || establishesNewBlockFormattingContext) {
-            blockContext = BlockContext.root(new FloatContext());
-            blockContext.setWidth(containerOuterWidth);
-            blockContext.applyContentBoxInset(contentBoxInset.left, contentBoxInset.right);
-        } else {
-            blockContext = inheritedContext;
-            // The inherited context already carries this block's border-box position; add the
-            // block's own padding/border so content-box queries use the right edges.
-            blockContext.applyContentBoxInset(contentBoxInset.left, contentBoxInset.right);
-        }
+        BlockContext blockContext = isBfcRoot ? BlockContext.root() : inheritedContext;
+        if (isBfcRoot) blockContext.setWidth(containerOuterWidth);
+        blockContext.applyContentBoxInset(contentBoxInset.left, contentBoxInset.right);
 
         InFlowLayoutResult layoutResult = performFinalLayoutOnChildren(
             items,
@@ -774,6 +710,12 @@ public class BlockComputer {
             childrenMarginsAdjoinOwnEdges,
             blockContext
         );
+        // The root of a block formatting context contains the floats inside it.
+        float intrinsicOuterHeight = layoutResult.contentHeight;
+        if (isBfcRoot && blockContext.hasFloatedContentContribution()) {
+            intrinsicOuterHeight = Math.max(intrinsicOuterHeight,
+                blockContext.floatedContentHeightIncludingBottomInset(contentBoxInset.bottom));
+        }
 
         float containerOuterHeight = styledBasedKnownDimensions.height;
         if (!Float.isNaN(containerOuterHeight)
@@ -784,7 +726,7 @@ public class BlockComputer {
             // from a definite inline size is floored by the content height, so a box with
             // `width: 100px; aspect-ratio: 2/1` holding 100px of content is 100px tall rather
             // than the transferred 50px (WPT block-aspect-ratio-009, 042).
-            float contentHeightGrown = Math.max(containerOuterHeight, layoutResult.contentHeight);
+            float contentHeightGrown = Math.max(containerOuterHeight, intrinsicOuterHeight);
             contentHeightGrown = TaffyMath.clamp(contentHeightGrown, minSize.height, maxSize.height);
             containerOuterHeight = Math.max(
                 contentHeightGrown, !Float.isNaN(paddingBorderSize.height) ? paddingBorderSize.height : 0);
@@ -795,17 +737,7 @@ public class BlockComputer {
             // and this branch is skipped); during a measurement the aspect ratio is instead
             // folded into the content-based height, which is the legacy (content-inclusive)
             // measurement that flex/grid intrinsic sizing has been verified against.
-            float contentHeight = layoutResult.contentHeight;
-            // A BFC root contains its floats: the content height extends to the bottom margin
-            // edge of any floated descendant, and the root's bottom padding and border sit below
-            // that (upstream #1384, f6b87ac4). This runs before min/max clamping, matching the
-            // upstream order.
-            if (containsFloats && layoutResult.floatContentContribution > 0.0f) {
-                contentHeight = Math.max(
-                    contentHeight,
-                    layoutResult.floatContentContribution + contentBoxInset.bottom
-                );
-            }
+            float contentHeight = intrinsicOuterHeight;
             if (!Float.isNaN(aspectRatio) && !Float.isNaN(containerOuterWidth)) {
                 float arDerivedHeight = (containerOuterWidth - boxSizingAdjustment.width) / aspectRatio
                                         + boxSizingAdjustment.height;
@@ -847,7 +779,7 @@ public class BlockComputer {
         if (!AlignmentHelper.isUnset(alignContent)) {
             float resolvedContentBoxInsetHeight = contentBoxInset.top + contentBoxInset.bottom;
             float containerInnerHeight = containerOuterHeight - resolvedContentBoxInsetHeight;
-            float inflowContentHeight = layoutResult.contentHeight - resolvedContentBoxInsetHeight;
+            float inflowContentHeight = intrinsicOuterHeight - resolvedContentBoxInsetHeight;
             float freeSpace = containerInnerHeight - inflowContentHeight;
             float groupOffset = blockAlignContentOffset(alignContent, freeSpace);
 
@@ -862,7 +794,7 @@ public class BlockComputer {
                         item.finalLayout = shifted;
                     }
                     if (item.position.isOutOfFlow()) {
-                        item.staticPosition.y += groupOffset;
+                        item.staticY += groupOffset;
                     }
                 }
                 if (!Float.isNaN(firstBaseline)) {
@@ -946,25 +878,33 @@ public class BlockComputer {
                            - scrollbarGutter.verticalAxisSum())
         );
 
-        // Layout absolutely positioned children
-        // Absolute position inset is border + scrollbar gutter (not padding), per CSS spec
-        FloatRect absolutePositionInset = new FloatRect(
+        FloatRect outOfFlowArea = new FloatRect(
             resolvedBorder.left + scrollbarGutter.left,
-            resolvedBorder.right + scrollbarGutter.right,
+            finalOuterSize.width - resolvedBorder.right - scrollbarGutter.right,
             resolvedBorder.top + scrollbarGutter.top,
-            resolvedBorder.bottom + scrollbarGutter.bottom
+            finalOuterSize.height - resolvedBorder.bottom - scrollbarGutter.bottom
         );
-        // Out-of-flow children contribute against their own positioning area, which is the client
-        // area itself, so the container description carries no padding of its own (upstream's oof
-        // pass describes its container with a zero padding rectangle and a zero margin).
-        // SO-01 / upstream #1118.
-        OutOfFlowOverflow outOfFlowOverflow = performAbsoluteLayoutOnChildren(
-            items,
-            finalOuterSize,
-            absolutePositionInset,
-            overflow,
-            new ScrollableOverflowUtil.Container(scrollContainer, clientSize, rtl, false, FloatRect.zero())
-        );
+        OutOfFlowLayout outOfFlow = new OutOfFlowLayout(layoutComputer, node, direction, overflow, outOfFlowArea);
+        FloatSize outOfFlowContentSize = FloatSize.zero();
+        for (int itemIndex = 0, itemCount = items.size(); itemIndex < itemCount; itemIndex++) {
+            BlockItem item = items.get(itemIndex);
+            if (!item.position.isOutOfFlow()) continue;
+            // Without an alignment of its own a child takes the justify-items of the container, but a block container
+            // has no align-items (https://www.w3.org/TR/css-position-3/#staticpos-rect).
+            AlignItems justifySelf = AlignmentHelper.resolveSelfRelative(
+                AlignmentHelper.isUnset(item.justifySelf) ? style.justifyItems : item.justifySelf,
+                item.direction, direction, true);
+            AlignItems alignSelf = AlignmentHelper.resolveSelfRelative(
+                item.alignSelf, item.direction, direction, false);
+            Layout childLayout = outOfFlow.layout(item.nodeId, item.order,
+                OutOfFlowLayout.StaticPosition.of(contentBoxInset.left, containerOuterWidth - contentBoxInset.right,
+                    justifySelf, rtl),
+                OutOfFlowLayout.StaticPosition.of(item.staticY, item.staticY, alignSelf, false));
+            if (childLayout != null) {
+                outOfFlowContentSize = ContentSizeUtil.max(outOfFlowContentSize, contentSizeContribution(
+                    childLayout, item.overflow, rtl, containerOuterWidth, resolvedBorder, scrollbarGutter));
+            }
+        }
 
         // Layout hidden children. Hidden children are filtered out of `items` by
         // generateItemList, so walk the actual child list (in tree order) to find them.
@@ -1007,8 +947,7 @@ public class BlockComputer {
         ScrollableOverflowUtil.Container inFlowOverflowContainer = new ScrollableOverflowUtil.Container(
             scrollContainer, clientSize, rtl, false, resolvedPadding);
 
-        FloatRect accumulatedOverflow = ScrollableOverflowUtil.union(
-            FloatRect.zero(), outOfFlowOverflow.scrollableOverflow());
+        FloatRect accumulatedOverflow = outOfFlow.scrollableOverflow();
 
         // The legacy 1.2 content size is still reported by this record component, and is what
         // scrollWidth()/scrollHeight() consume until the P4 integration switches them to the
@@ -1076,7 +1015,7 @@ public class BlockComputer {
                 inFlowContentSize.height + resolvedPadding.bottom
             );
         }
-        FloatSize contentSize = ContentSizeUtil.max(inFlowContentSize, outOfFlowOverflow.contentSize());
+        FloatSize contentSize = ContentSizeUtil.max(inFlowContentSize, outOfFlowContentSize);
 
         // The container's own extent is part of its scrollable overflow region too: in RTL the
         // client area's right edge is the scroll origin, and a scroll container's own end padding
@@ -1099,14 +1038,6 @@ public class BlockComputer {
         // non-scroll box keeps all of its overflow for propagation and hit testing.
         ScrollableOverflow scrollableOverflow = ScrollableOverflowUtil.finalizeScrollableOverflow(
             accumulatedOverflow, clientSize, rtl, false, scrollContainer);
-
-        // Layout containment suppresses the box's baseline for baseline-alignment purposes: the
-        // box is treated as having no baseline, so a baseline-aligning parent (or any baseline-
-        // consuming ancestor) synthesizes one from its border box instead of using its content's.
-        // Upstream #1128 (Contain::suppresses_baseline). Paint containment does NOT suppress it.
-        if (contain.suppressesBaseline()) {
-            firstBaseline = NaN;
-        }
 
         // The final layout output carries the container's first baseline. The ComputeSize returns
         // above deliberately stay baseline-less: upstream returns LayoutOutput::from_outer_size
@@ -1176,16 +1107,6 @@ public class BlockComputer {
     private static float nonPositive(float margin) {
         return Float.isNaN(margin) ? 0f : Math.min(0f, margin);
     }
-
-    /**
-     * The scrollable-overflow rectangle and the legacy content size contributed by a container's
-     * out-of-flow children (P4/SO-01/SO-02).
-     *
-     * @param scrollableOverflow the union of the out-of-flow contributions, in the container's
-     *                           client-area frame
-     * @param contentSize        the legacy content-size extent of the same children
-     */
-    private record OutOfFlowOverflow(FloatRect scrollableOverflow, FloatSize contentSize) {}
 
     private List<BlockItem> generateItemList(
         NodeId node, FloatSize nodeInnerSize, TaffyDirection containerDirection) {
@@ -1299,15 +1220,18 @@ public class BlockComputer {
             item.heightStyle = childSize.height;
             item.widthStyle = childSize.width;
             item.aspectRatio = aspectRatio;
-            item.staticPosition = FloatPoint.ZERO;
             item.canBeCollapsedThrough = false;
             item.isTable = childStyle.getItemIsTable();
             item.isCompressibleReplaced = childStyle.isCompressibleReplaced();
             item.justifySelf = childStyle.justifySelf;
             item.alignSelf = childStyle.getAlignSelf();
             item.floatStyle = childStyle.getFloat();
-            item.display = childStyle.getDisplay();
-            item.contain = childStyle.getContain();
+            item.isInSameBfc = childStyle.getDisplay() == TaffyDisplay.BLOCK
+                && !item.isTable
+                && !childStyle.itemIsReplaced
+                && !item.position.isOutOfFlow()
+                && !item.floatStyle.isFloated()
+                && !establishesBlockFormattingContext(childStyle);
             item.clear = childStyle.getClear();
             // Equivalent to {@code layoutComputer.resolveDirection(childId)}: an inherited
             // direction resolves to the nearest ancestor's explicit value, which is exactly the
@@ -1368,12 +1292,7 @@ public class BlockComputer {
         for (int i = 0, size = items.size(); i < size; i++) {
             BlockItem item = items.get(i);
             item.finalLayout = null;
-            item.staticPosition = FloatPoint.ZERO;
             item.canBeCollapsedThrough = false;
-            item.staticAlignX = null;
-            item.staticAlignY = null;
-            item.staticAreaStartX = 0f;
-            item.staticAreaEndX = 0f;
         }
     }
 
@@ -1491,15 +1410,15 @@ public class BlockComputer {
                 // parent size and available space instead of the real pass, and a later final
                 // cache hit can leave those probe layouts behind (seed 6: n21 percentage height
                 // resolved against the probe's height).
-                FloatSize measuredSize = layoutComputer.measureChildSize(
+                float measuredWidth = layoutComputer.measureChildSize(
                     item.nodeId,
                     knownDimensions,
                     new FloatSize(NaN, NaN),
                     new TaffySize<>(itemAvailable, AvailableSpace.minContent()),
                     SizingMode.INHERENT_SIZE,
-                    TaffyLine.TRUE
+                    RequestedAxis.HORIZONTAL,
+                    item.isInSameBfc ? TaffyLine.TRUE : TaffyLine.FALSE
                 );
-                float measuredWidth = measuredSize.width;
                 // The cap is the item's min-content contribution, so its fit-content contribution
                 // is min(max-content, max(cap, available)). Upstream #1401 (4aca4f49).
                 float cap = item.minContentWidthCap;
@@ -1555,28 +1474,14 @@ public class BlockComputer {
         // is definite; a percentage basis is a content box, so the resolved vertical content box
         // inset is subtracted from the border box basis. NaN (indefinite) stays NaN.
         // BK-08 / upstream #866 (25759dad).
-        float containerInnerWidth = containerOuterWidth - contentBoxInset.left - contentBoxInset.right;
+        float containerInnerWidth = Math.max(0f, containerOuterWidth - contentBoxInset.left - contentBoxInset.right);
         float childPercentageResolutionHeight = TaffyMath.maybeSub(
             containerPercentageResolutionHeight, contentBoxInset.top + contentBoxInset.bottom);
         FloatSize parentSize = new FloatSize(containerInnerWidth, childPercentageResolutionHeight);
-        // Vertical available space in block flow is indefinite, which this port represents as
-        // MaxContent. Passing MinContent made every descendant grid believe it was being sized
-        // under a min-content constraint, in which the track maximisation step has zero free
-        // space, so auto rows containing only scroll-container items collapsed to zero height.
-        // BK-15(b) / upstream #965.
-        TaffySize<AvailableSpace> availableSpace = new TaffySize<>(
-            AvailableSpace.definite(containerInnerWidth),
-            AvailableSpace.maxContent()
-        );
-
-        // The available space handed to an in-flow item is the container's own, narrowed by the
-        // item's horizontal margin sum. The TaffySize wrapper therefore only differs by
-        // that sum, so it is rebuilt only when the sum changes -- in a container whose items share
-        // their horizontal margins (the overwhelmingly common case) once per pass. Everything
-        // that consumes it (the layout cache included) reads the value rather than retaining or
-        // mutating the wrapper.
+        // The available space depends on nothing but the width that an item stretches to, which is usually the same for
+        // all of them.
         TaffySize<AvailableSpace> itemAvailableSpace = null;
-        float itemAvailableSpaceMarginSum = NaN;
+        float itemAvailableWidth = NaN;
 
         float committedYOffset = contentBoxInset.top;
         float yOffsetForAbsolute = contentBoxInset.top;
@@ -1588,8 +1493,12 @@ public class BlockComputer {
         // one. NaN until such a child is laid out (upstream #996, refined by #1323).
         float firstBaseline = NaN;
 
-        // Check RTL once at the start
-        boolean isRtl = direction != null && direction.isRtl();
+        // Set while the active margins contain those of an empty box with clearance. They collapse with the margins of
+        // the boxes after it, but not with the bottom margin of the container.
+        boolean activeMarginsHaveClearance = false;
+
+        boolean isRtl = direction.isRtl();
+        if (!ownMarginsCollapseWithChildren.start) blockContext.commitMargins();
 
         // Index access on the ArrayList item list: this is the per-child hot loop of block
         // layout, so it avoids the iterator allocation and its per-element concurrent-modification
@@ -1597,32 +1506,7 @@ public class BlockComputer {
         for (int itemIndex = 0, itemCount = items.size(); itemIndex < itemCount; itemIndex++) {
             BlockItem item = items.get(itemIndex);
             if (item.position.isOutOfFlow()) {
-                // The static-position rectangle of an out-of-flow child spans the container's
-                // content box in the inline axis, and is a zero-height line at the child's
-                // hypothetical position in the block axis (css-position-3 staticpos-rect). The
-                // child's own self-alignment properties decide which edge of the inline rectangle
-                // it uses; 'justify-self: auto' takes the container's 'justify-items', while block
-                // layout has no block-axis container fallback for 'align-self'.
-                // Upstream #1206 (a4dff69e).
-                float areaStart = contentBoxInset.left;
-                float areaEnd = containerOuterWidth - contentBoxInset.right;
-                AlignItems justifySelf = item.justifySelf != null && item.justifySelf != AlignItems.AUTO
-                                         ? item.justifySelf
-                                         : justifyItems;
-                if (justifySelf == AlignItems.AUTO) {
-                    justifySelf = null;
-                }
-                item.staticAlignX = AlignmentHelper.resolveSelfRelative(justifySelf, item.direction, direction, true);
-                AlignItems alignSelf = item.alignSelf != null && item.alignSelf != AlignItems.AUTO
-                                       ? item.alignSelf
-                                       : null;
-                item.staticAlignY = AlignmentHelper.resolveSelfRelative(alignSelf, item.direction, direction, false);
-                item.staticAreaStartX = areaStart;
-                item.staticAreaEndX = areaEnd;
-                item.staticPosition = new FloatPoint(
-                    staticAlignmentEdge(areaStart, areaEnd, item.staticAlignX, isRtl),
-                    yOffsetForAbsolute
-                );
+                item.staticY = yOffsetForAbsolute;
                 continue;
             }
 
@@ -1668,169 +1552,16 @@ public class BlockComputer {
             float nonAutoMarginBottom = Float.isNaN(marginBottom) ? 0f : marginBottom;
             float itemNonAutoXMarginSum = nonAutoMarginLeft + nonAutoMarginRight;
 
-            // === Floated child (CSS 2.2 §9.5.1) ===
-            //
-            // A float is laid out at its shrink-to-fit size, removed from the normal block flow
-            // and placed through the container's FloatContext. It does not advance the in-flow
-            // cursor; later in-flow blocks find a content slot that avoids it. The container's
-            // auto height only grows for a BFC root (flow-root / scroll container), matching
-            // upstream's #1384 rule.
+            // While true, the margins so far are applied outside of the container.
+            boolean collapsesWithContainer = isCollapsingWithFirstMarginSet && ownMarginsCollapseWithChildren.start;
+
             if (item.floatStyle.isFloated()) {
-                float availableWidth = Math.max(0.0f, containerInnerWidth - itemNonAutoXMarginSum);
-                float floatWidth = item.size.width;
-                if (Float.isNaN(floatWidth)) {
-                    // width:auto on a float is shrink-to-fit: use the max-content measurement,
-                    // clamped by the available width.
-                    FloatSize measured = layoutComputer.measureChildSize(
-                        item.nodeId,
-                        new FloatSize(NaN, item.size.height),
-                        parentSize,
-                        new TaffySize<>(AvailableSpace.maxContent(), AvailableSpace.maxContent()),
-                        SizingMode.INHERENT_SIZE,
-                        TaffyLine.FALSE
-                    );
-                    floatWidth = Float.isNaN(measured.width)
-                                 ? availableWidth
-                                 : Math.min(measured.width, availableWidth);
-                }
-                floatWidth = TaffyMath.clamp(floatWidth, item.minSize.width, item.maxSize.width);
-                // A definite block-axis min-size transfers through the ratio to floor the
-                // shrink-to-fit inline size (block-aspect-ratio-025: an empty ratio-1 float
-                // with min-height: 100px is 100px wide).
-                if (Float.isNaN(item.size.width) && !Float.isNaN(item.aspectRatio)
-                        && !Float.isNaN(item.minSize.height)) {
-                    floatWidth = TaffyMath.clamp(
-                        Math.max(floatWidth, item.minSize.height * item.aspectRatio),
-                        item.minSize.width, item.maxSize.width);
-                }
-
-                LayoutOutput itemOutput = layoutComputer.performChildLayout(
-                    item.nodeId,
-                    new FloatSize(floatWidth, item.size.height),
-                    parentSize,
-                    new TaffySize<>(AvailableSpace.definite(availableWidth), AvailableSpace.maxContent()),
-                    SizingMode.INHERENT_SIZE,
-                    // A float establishes a new block formatting context: its margins never
-                    // collapse with its children's or its siblings'.
-                    TaffyLine.FALSE,
-                    runMode,
-                    // Marks this immediate child layout as a float so its own floats are
-                    // contained by its height; the context also bypasses the normal cache.
-                    BlockContext.rootAsFloat()
-                );
-                FloatSize finalSize = itemOutput.size();
-                // Negative margins can make the margin box smaller than the border box; the
-                // placement context requires a finite non-negative size.
-                float marginBoxWidth = Math.max(0.0f, finalSize.width + itemNonAutoXMarginSum);
-                float marginBoxHeight = Math.max(
-                    0.0f, finalSize.height + nonAutoMarginTop + nonAutoMarginBottom);
-                float minY = committedYOffset + activeCollapsibleMarginSet.resolve();
-                FloatContext.Direction floatDirection = item.floatStyle == TaffyFloat.LEFT
-                                                        ? FloatContext.Direction.LEFT
-                                                        : FloatContext.Direction.RIGHT;
-                FloatContext.FloatPlacement placement = blockContext.placeFloatedBox(
-                    marginBoxWidth,
-                    marginBoxHeight,
-                    minY,
-                    floatDirection,
-                    item.clear
-                );
-
-                // The context returns the margin-box position relative to this block's border
-                // box; the Layout reports the border box. A relative inset is applied afterwards
-                // and does not affect the placement of any other box (CSS 2.2 9.4.3).
-                float x = placement.x() + nonAutoMarginLeft;
-                float y = placement.y() + nonAutoMarginTop;
-                if (item.position == TaffyPosition.RELATIVE) {
-                    x += relativeInsetX(item.inset, containerInnerWidth, isRtl);
-                    y += relativeInsetY(item.inset, childPercentageResolutionHeight);
-                }
-
-                FloatSize scrollbarSize = scrollbarSize(item);
-                item.finalLayout = new Layout(
-                    item.order,
-                    new FloatPoint(x, y),
-                    finalSize,
-                    itemOutput.contentSize(),
-                    itemOutput.scrollableOverflow(),
-                    scrollbarSize,
-                    item.border,
-                    item.padding,
-                    new FloatRect(
-                        nonAutoMarginLeft, nonAutoMarginRight,
-                        nonAutoMarginTop, nonAutoMarginBottom)
-                );
+                float minY = collapsesWithContainer
+                    ? committedYOffset : committedYOffset + activeCollapsibleMarginSet.resolve();
+                layoutFloat(item, runMode, minY, collapsesWithContainer, containerInnerWidth, parentSize,
+                    new FloatRect(nonAutoMarginLeft, nonAutoMarginRight, nonAutoMarginTop, nonAutoMarginBottom),
+                    isRtl, blockContext);
                 continue;
-            }
-
-            // Avoid the container's floats for a non-floated block. findBfcSlot applies the
-            // box's lead/trail margins (including negative margins) and keeps retrying after the
-            // returned segment until the box's desired border width fits. With no active float
-            // this is skipped, keeping the non-float path unchanged.
-            float floatSlotX = 0.0f;
-            float floatSlotY = NaN;
-            float floatSlotWidth = containerInnerWidth;
-            float floatAvailableWidth = containerInnerWidth;
-            boolean avoidsFloats = false;
-            boolean pushedBelowFloat = false;
-            float minYForSlot = committedYOffset + activeCollapsibleMarginSet.resolve();
-            if (blockContext.hasActiveFloats(minYForSlot)) {
-                // Only the styled (minimum) height is known before the box is laid out. Clamp it
-                // by min/max and fall back to min-height, matching upstream #1385; otherwise a
-                // style height larger than max-height would check the box against floats it can
-                // never reach.
-                float clampedStyleHeight = maybeClamp(
-                    item.size, item.minSize, item.maxSize).height;
-                float minHeight = !Float.isNaN(clampedStyleHeight) ? clampedStyleHeight : 0.0f;
-                if (!Float.isNaN(item.minSize.height)) {
-                    minHeight = Math.max(minHeight, item.minSize.height);
-                }
-                minHeight = Math.max(minHeight, item.paddingBorderSum.height);
-                float minAutoWidth = Math.max(0.0f, -itemNonAutoXMarginSum);
-
-                int afterSegment = FloatContext.NO_REGION;
-                BfcSlot slot;
-                while (true) {
-                    slot = blockContext.findBfcSlot(
-                        minYForSlot,
-                        minHeight,
-                        nonAutoMarginLeft,
-                        nonAutoMarginRight,
-                        direction,
-                        item.clear,
-                        afterSegment
-                    );
-                    float desiredWidth = !Float.isNaN(item.size.width)
-                                         ? item.size.width
-                                         : Math.max(slot.stretchWidth(), minAutoWidth);
-                    desiredWidth = TaffyMath.clamp(desiredWidth, item.minSize.width, item.maxSize.width);
-                    // A box whose block size is derived from its inline size through an aspect
-                    // ratio must fit vertically in the slot too: otherwise a 100px-tall
-                    // ratio-1 box would be placed in a 50px-tall float slot and overlap the
-                    // float that starts below it (WPT floats-aspect-ratio-001). Retry with the
-                    // next segment, where the strip is narrower and the derived height smaller.
-                    float desiredHeight = !Float.isNaN(item.size.height)
-                                          ? item.size.height
-                                          : (!Float.isNaN(item.aspectRatio) && !Float.isNaN(desiredWidth)
-                                             ? desiredWidth / item.aspectRatio : NaN);
-                    if (!slot.hasSegment()
-                        || (desiredWidth <= slot.borderWidth() + FloatContext.FIT_TOLERANCE
-                            && (Float.isNaN(desiredHeight)
-                                || desiredHeight <= slot.height() + FloatContext.FIT_TOLERANCE))) {
-                        break;
-                    }
-                    if (slot.segmentId() == FloatContext.NO_REGION) {
-                        break;
-                    }
-                    afterSegment = slot.segmentId();
-                }
-
-                floatSlotX = slot.x();
-                floatSlotY = slot.y();
-                floatSlotWidth = slot.borderWidth();
-                floatAvailableWidth = Math.max(0.0f, slot.stretchWidth());
-                avoidsFloats = true;
-                pushedBelowFloat = slot.y() > minYForSlot;
             }
 
             // Resolve this item's inline-axis self alignment (css-align-3 section 6.1.1, upstream
@@ -1854,183 +1585,69 @@ public class BlockComputer {
                 ? null
                 : justifySelf;
 
-            FloatSize knownDimensions;
-            // Unless stretched, tables and compressible replaced elements resolve their own
-            // width instead of being stretch-sized (CSS2 section 10.3.3): an auto-width table is
-            // sized by its content, and a replaced element's auto width is its intrinsic size,
-            // not the containing block's width. Upstream passes Size::NONE for both so the
-            // child's own layout resolves its style/intrinsic size; a stretch justify-self
-            // stretches such a box through the regular stretch path instead (upstream #1250).
-            // BK-04 / upstream #1002 (945de0dd); ST-05's isCompressibleReplaced().
-            if ((item.isTable || item.isCompressibleReplaced) && !isStretchJustifySelf) {
-                knownDimensions = new FloatSize(NaN, NaN);
-            } else {
-                // The width this item would take if it were stretched to fill its containing
-                // block's content box (less the block margins that stay outside it).
-                float stretchWidth = Math.max(0f, avoidsFloats
-                                                  ? floatAvailableWidth
-                                                  : containerInnerWidth - itemNonAutoXMarginSum);
-                // "The automatic width of a block-level box whose justify-self is neither normal
-                // nor stretch is fit-content rather than stretch": express that as the
-                // fit-content sizing keyword, which resolves to a measurement under the stretch
-                // width (upstream #1250). An explicit sizing keyword on the item's own width
-                // (min-content, max-content, fit-content, fit-content(...), stretch) resolves
-                // either to an exact width or to a measurement under its own constraint
-                // (upstream #1099/#1103/#1247).
-                TaffyDimension widthStyle = nonStretchJustifySelf != null && item.widthIsAuto
-                                            ? TaffyDimension.fitContent()
-                                            : item.widthStyle;
-                SizingKeyword.Resolution keyword = SizingKeyword.resolve(
-                    widthStyle, stretchWidth, containerInnerWidth);
-                float keywordWidth = NaN;
-                if (keyword != null) {
-                    if (keyword.isExact()) {
-                        keywordWidth = keyword.getExactValue();
-                    } else {
-                        FloatSize measured = layoutComputer.measureChildSize(
-                            item.nodeId,
-                            new FloatSize(NaN, NaN),
-                            parentSize,
-                            new TaffySize<>(keyword.getMeasureAvailableSpace(), AvailableSpace.maxContent()),
-                            SizingMode.INHERENT_SIZE,
-                            TaffyLine.TRUE
-                        );
-                        keywordWidth = measured.width;
-                    }
+            boolean resolvesOwnWidth = (item.isTable || item.isCompressibleReplaced) && !isStretchJustifySelf;
+            boolean fitsContent = nonStretchJustifySelf != null;
+
+            float stretchWidth = Math.max(0f, containerInnerWidth - itemNonAutoXMarginSum);
+            float yMarginOffset = 0f;
+            // The space beside the floats for a box that has to avoid them.
+            BfcSlot slot = null;
+            boolean isPushedBelowFloat = false;
+            if (!item.isInSameBfc) {
+                if (!collapsesWithContainer) {
+                    yMarginOffset = activeCollapsibleMarginSet.copy().collapseWithMargin(nonAutoMarginTop).resolve();
                 }
-                float width = !Float.isNaN(item.size.width)
-                              ? item.size.width
-                              : (!Float.isNaN(keywordWidth) ? keywordWidth : stretchWidth);
-                // A definite block-axis min/max transfers through the ratio to constrain an auto
-                // or intrinsic inline size (css-sizing-4 transferred constraints): a box with
-                // `max-height: 100px; aspect-ratio: 1` and a max-content inline size is 100px
-                // wide, and `max-height: 40px; min-width: 100px` with the same ratio is 100px
-                // wide (the transferred cap lowers the stretch width to 40px, the explicit
-                // min-width then raises it back to 100px). Chrome never transfers the inline
-                // min/max into the block axis, so the reverse is deliberately not done.
-                if (Float.isNaN(item.size.width) && !Float.isNaN(item.aspectRatio)) {
-                    if (!Float.isNaN(item.maxSize.height)) {
-                        width = Math.min(width, item.maxSize.height * item.aspectRatio);
-                    }
-                    if (!Float.isNaN(item.minSize.height)) {
-                        width = Math.max(width, item.minSize.height * item.aspectRatio);
-                    }
+                float minY = committedYOffset + yMarginOffset;
+                if (blockContext.hasActiveFloats(minY)) {
+                    // An auto width is at least wide enough for the margin box not to have a negative width.
+                    float minAutoWidth = Math.max(0f, -itemNonAutoXMarginSum);
+                    slot = findSlotBesideFloats(item, runMode, minY, minAutoWidth, nonAutoMarginLeft, nonAutoMarginRight,
+                        nonAutoMarginTop, nonAutoMarginBottom, containerInnerWidth, parentSize,
+                        childrenMarginsAdjoinOwnEdges, resolvesOwnWidth, fitsContent, direction, blockContext);
+                    stretchWidth = Math.max(slot.stretchWidth(), minAutoWidth);
+                    isPushedBelowFloat = slot.y() > minY;
                 }
-                width = TaffyMath.clamp(width, item.minSize.width, item.maxSize.width);
-                // css-sizing-4 automatic minimum size: an inline size transferred from the block
-                // size is floored by the item's min-content contribution unless its own min-width
-                // overrides the automatic minimum. (WPT block-aspect-ratio-015/056/057.)
-                if (item.widthFromAspectRatio
-                    && !item.overflow.x.isScrollContainer()
-                    && !item.overflow.y.isScrollContainer()
-                    && (Float.isNaN(item.minSize.width)
-                        || item.minSize.width <= item.paddingBorderSum.width)) {
-                    FloatSize minContent = layoutComputer.measureChildSize(
-                        item.nodeId,
-                        new FloatSize(NaN, NaN),
-                        parentSize,
-                        new TaffySize<>(AvailableSpace.minContent(), AvailableSpace.maxContent()),
-                        SizingMode.INHERENT_SIZE,
-                        TaffyLine.TRUE
-                    );
-                    if (!Float.isNaN(minContent.width)) {
-                        width = Math.max(width, minContent.width);
-                        width = Math.max(
-                            TaffyMath.clamp(width, item.minSize.width, item.maxSize.width),
-                            item.paddingBorderSum.width);
-                    }
-                }
-                // A `height: stretch` item fills this container's content box, minus the block
-                // margins that cannot collapse through the corresponding edge of the containing
-                // block. A resolved style height (including one derived through `aspect-ratio`)
-                // wins, as upstream resolves `height.or(keyword_height)`. The remaining intrinsic
-                // sizing keywords are equal to the content size in the block axis, i.e. they
-                // behave like `auto`, so only `stretch` is handled here.
-                // Upstream #1242 (6a36efbe).
-                float keywordHeight = resolveStretchHeight(
-                    item.heightStyle,
-                    childPercentageResolutionHeight,
-                    nonAutoMarginTop,
-                    nonAutoMarginBottom,
-                    childrenMarginsAdjoinOwnEdges
-                );
-                // A block size derived from the inline size through the ratio is not passed down
-                // as a given: the item derives it itself during its final layout, where it can
-                // still be floored by the content height (its block-axis automatic minimum size).
-                // Handing the transferred height down would make it look specified and freeze it
-                // below the content (WPT block-aspect-ratio-009/017/034/035/042).
-                float resolvedHeight =
-                    item.heightFromAspectRatio
-                        ? keywordHeight
-                        : (!Float.isNaN(item.size.height) ? item.size.height : keywordHeight);
-                knownDimensions = maybeClamp(
-                    new FloatSize(width, resolvedHeight),
-                    item.minSize,
-                    item.maxSize
-                );
             }
 
-            // A plain block child participates in this BFC: give it a sub-context whose top is
-            // the estimated border-box y and whose x-insets position its border box inside the
-            // parent's content box. flow-root/scroll/table and other display types establish
-            // their own formatting context and are laid out without a context.
-            // A child that establishes its own formatting context (layout/paint containment) is
-            // deliberately excluded: it contains its own floats and only avoids the parent's, so
-            // sharing the parent's FloatContext would leak floats across the boundary. Upstream
-            // #1128's is_in_same_bfc gate.
+            FloatSize knownDimensions = resolveKnownDimensions(item, stretchWidth, nonAutoMarginTop, nonAutoMarginBottom,
+                containerInnerWidth, parentSize, childrenMarginsAdjoinOwnEdges, resolvesOwnWidth, fitsContent);
+            if (itemAvailableSpace == null || stretchWidth != itemAvailableWidth) {
+                itemAvailableWidth = stretchWidth;
+                itemAvailableSpace = blockAvailableSpace(stretchWidth);
+            }
+
+            Float clearThreshold = item.isInSameBfc && item.clear != Clear.NONE
+                ? blockContext.clearedThreshold(item.clear) : null;
             BlockContext childBlockContext = null;
-            if (item.display == TaffyDisplay.BLOCK
-                && !item.isTable
-                && !item.overflow.x.isScrollContainer()
-                && !item.overflow.y.isScrollContainer()
-                && !item.contain.establishesIndependentFormattingContext()) {
-                // A table or replaced child has no known width (it resolves its own size), so the
-                // containing block used for float avoidance is the stretch width it would get if
-                // it were stretch-sized instead of a zero width, matching upstream #1002's
-                // `known_dimensions.width.unwrap_or(stretch_width)`.
-                float childWidth = knownDimensions.width;
-                if (Float.isNaN(childWidth)) {
-                    childWidth = avoidsFloats
-                                 ? floatAvailableWidth
-                                 : containerInnerWidth - itemNonAutoXMarginSum;
-                    childWidth = Math.max(childWidth, item.paddingBorderSum.width);
-                }
-                float childLeftInset = contentBoxInset.left + nonAutoMarginLeft;
+            if (item.isInSameBfc) {
+                float childWidth = Math.max(
+                    Float.isNaN(knownDimensions.width) ? stretchWidth : knownDimensions.width,
+                    item.paddingBorderSum.width);
+                float childLeftInset = isRtl
+                    ? containerOuterWidth - contentBoxInset.right - nonAutoMarginRight - childWidth
+                    : contentBoxInset.left + nonAutoMarginLeft;
                 float childRightInset = containerOuterWidth - childLeftInset - childWidth;
-                float estimatedY = committedYOffset + activeCollapsibleMarginSet.resolve();
+                // The margins that collapse through the child are not known yet.
+                float estimatedY = committedYOffset
+                    + activeCollapsibleMarginSet.copy().collapseWithMargin(nonAutoMarginTop).resolve();
+                if (clearThreshold != null) estimatedY = Math.max(estimatedY, clearThreshold);
                 childBlockContext = blockContext.subContext(estimatedY, childLeftInset, childRightInset);
             }
 
             // The parent's run mode is propagated: measuring this container must not make its
             // children write layout state, and a vertical ComputeSize pass needs the children's
             // margin-collapse outputs. BK-02 / upstream #972.
-            if (itemAvailableSpace == null || itemNonAutoXMarginSum != itemAvailableSpaceMarginSum) {
-                itemAvailableSpace = new TaffySize<>(
-                    subtractFromAvailable(availableSpace.width, itemNonAutoXMarginSum),
-                    availableSpace.height
-                );
-                itemAvailableSpaceMarginSum = itemNonAutoXMarginSum;
-            }
-            LayoutOutput itemOutput = childBlockContext != null
-                ? layoutComputer.performChildLayout(
-                    item.nodeId,
-                    knownDimensions,
-                    parentSize,
-                    itemAvailableSpace,
-                    SizingMode.INHERENT_SIZE,
-                    TaffyLine.TRUE,
-                    runMode,
-                    childBlockContext
-                )
-                : layoutComputer.performChildLayout(
-                    item.nodeId,
-                    knownDimensions,
-                    parentSize,
-                    itemAvailableSpace,
-                    SizingMode.INHERENT_SIZE,
-                    TaffyLine.TRUE,
-                    runMode
-                );
+            LayoutOutput itemOutput = layoutComputer.performChildLayout(
+                item.nodeId,
+                knownDimensions,
+                parentSize,
+                itemAvailableSpace,
+                SizingMode.INHERENT_SIZE,
+                item.isInSameBfc ? TaffyLine.TRUE : TaffyLine.FALSE,
+                runMode,
+                childBlockContext
+            );
+            if (childBlockContext != null) blockContext.addAdjoiningFloatsOf(childBlockContext);
 
             FloatSize finalSize = itemOutput.size();
 
@@ -2040,238 +1657,159 @@ public class BlockComputer {
             CollapsibleMarginSet bottomMarginSet = itemOutput.bottomMargin().copy()
                                                              .collapseWithMargin(nonAutoMarginBottom);
 
-            // Expand auto margins
-            float freeXSpace = avoidsFloats
-                               ? Math.max(0, floatAvailableWidth - finalSize.width)
-                               : Math.max(0, containerInnerWidth - finalSize.width - itemNonAutoXMarginSum);
+            float freeXSpace = Math.max(0f, stretchWidth - finalSize.width);
             int autoMarginCount = (autoMarginLeft ? 1 : 0) + (autoMarginRight ? 1 : 0);
             float xAxisAutoMarginSize = autoMarginCount > 0 ? freeXSpace / autoMarginCount : 0;
-
-            // Layout.margin reports the child's *own* margins. The collapsed sets above describe
-            // where the box is placed relative to its siblings (a parent/child margin interaction),
-            // not the box's own margin; reporting them leaked the parent's collapsed margin into
-            // the child's margin. Auto margins report 0 here: the resolved auto size is only
-            // consumed by the positioning maths. BK-10 / upstream #1287.
             float resolvedMarginLeft = Float.isNaN(marginLeft) ? xAxisAutoMarginSize : marginLeft;
             float resolvedMarginRight = Float.isNaN(marginRight) ? xAxisAutoMarginSize : marginRight;
-            // A box whose four reported margin components are all zero shares the read-only zero
-            // rectangle with the other zero geometry it already receives (padding/border), instead
-            // of allocating one per child. P18.
+
+            // Percentages of a relative inset resolve against the content box of the container, and against nothing
+            // while its height is indefinite. BK-08 / upstream #1122 (f1a03062).
+            FloatPoint insetOffset = item.position == TaffyPosition.RELATIVE
+                ? LayoutComputer.relativeOffset(item.inset, parentSize, isRtl)
+                : ZERO_POINT;
+
+            if (item.isInSameBfc && !collapsesWithContainer) {
+                yMarginOffset = activeCollapsibleMarginSet.copy().collapseWithSet(topMarginSet).resolve();
+            }
+
+            // Clearance (CSS 2.2 section 9.5.2) moves a box below the floats if its margins alone do not. If a float
+            // adjoins the margins that the top margin of the box would collapse with, the float would move along with
+            // the box, so the box always gets clearance.
+            boolean hasClearance = false;
+            if (clearThreshold != null) {
+                float hypotheticalY = committedYOffset
+                    + activeCollapsibleMarginSet.copy().collapseWithSet(topMarginSet).resolve();
+                if (blockContext.hasAdjoiningFloat(item.clear) || hypotheticalY < clearThreshold) {
+                    hasClearance = true;
+                    yMarginOffset = clearThreshold - committedYOffset
+                        - (collapsesWithContainer ? activeCollapsibleMarginSet.resolve() : 0f);
+                }
+            }
+            item.canBeCollapsedThrough = itemOutput.marginsCanCollapseThrough() && !hasClearance;
+
+            float y = slot != null ? slot.y() : committedYOffset + yMarginOffset;
+
+            // A slot has the margins of the box applied already, except for auto margins.
+            float alignmentStart = slot != null ? slot.x() - nonAutoMarginLeft : contentBoxInset.left;
+            float alignmentEnd = slot != null
+                ? slot.x() + slot.borderWidth() + nonAutoMarginRight
+                : contentBoxInset.left + containerInnerWidth;
+            float x = isRtl
+                ? alignmentEnd - resolvedMarginRight - finalSize.width
+                : alignmentStart + resolvedMarginLeft;
+
+            // justify-self aligns the margin box and takes precedence over text-align, but auto margins take
+            // precedence over both because they have absorbed the free space (upstream #1250).
+            if (nonStretchJustifySelf != null) {
+                if (autoMarginCount == 0) {
+                    float freeSpace = alignmentEnd - alignmentStart
+                        - finalSize.width - resolvedMarginLeft - resolvedMarginRight;
+                    AlignItems keyword = AlignmentHelper.resolveSelfSafety(nonStretchJustifySelf, freeSpace < 0f);
+                    float offset = switch (keyword) {
+                        case CENTER -> freeSpace / 2f;
+                        case END, FLEX_END, SELF_END -> isRtl ? 0f : freeSpace;
+                        default -> isRtl ? freeSpace : 0f;
+                    };
+                    x = alignmentStart + resolvedMarginLeft + offset;
+                }
+            } else {
+                float freeSpace = containerInnerWidth - finalSize.width - resolvedMarginLeft - resolvedMarginRight;
+                if (freeSpace > 0f) {
+                    x += switch (textAlign) {
+                        case LEFT -> isRtl ? -freeSpace : 0f;
+                        case RIGHT -> isRtl ? 0f : freeSpace;
+                        case END -> isRtl ? -freeSpace : freeSpace;
+                        case CENTER -> isRtl ? -freeSpace / 2f : freeSpace / 2f;
+                        default -> 0f;
+                    };
+                }
+            }
+
+            if (childBlockContext != null && childBlockContext.hasFloatedContentContribution()) {
+                blockContext.addChildFloatedContentHeightContribution(
+                    y + childBlockContext.floatedContentHeightContribution());
+            }
+
+            // The first baseline of the container is that of its first in-flow child that has one, without the
+            // relative offset of the child (upstream #996/#1323).
+            if (Float.isNaN(firstBaseline)) {
+                firstBaseline = BaselineHelper.childFirstBaseline(
+                    itemOutput, y, item.overflow.y.isScrollContainer());
+            }
+
+            // The used value of an auto margin includes the space that the box leaves for floats.
+            if (slot != null) {
+                if (autoMarginLeft) resolvedMarginLeft += slot.x() - contentBoxInset.left;
+                if (autoMarginRight) {
+                    resolvedMarginRight += contentBoxInset.left + containerInnerWidth - slot.x() - slot.borderWidth();
+                }
+            }
             FloatRect resolvedMargin = resolvedMarginLeft == 0f && resolvedMarginRight == 0f
                                        && nonAutoMarginTop == 0f && nonAutoMarginBottom == 0f
                                        ? ZERO_RECT
                                        : new FloatRect(resolvedMarginLeft, resolvedMarginRight,
                                                        nonAutoMarginTop, nonAutoMarginBottom);
 
-            // Resolve item inset. Only `position: relative` applies its inset as a correction
-            // offset. Static and sticky boxes are laid out in normal flow without a relative
-            // offset (a sticky offset depends on the scroll position and is the caller's job),
-            // and fixed is out of flow, so it is positioned by the absolute pass instead.
-            // Upstream #1140.
-            // Horizontal insets resolve against the containing block width; vertical insets
-            // against its percentage resolution height (not a hard-coded zero basis, which made
-            // e.g. `top: 50%` a no-op). BK-08 / upstream #1122 (f1a03062).
-            float insetOffsetX = 0f;
-            float insetOffsetY = 0f;
-            if (item.position == TaffyPosition.RELATIVE) {
-                insetOffsetX = relativeInsetX(item.inset, containerInnerWidth, isRtl);
-                insetOffsetY = relativeInsetY(item.inset, childPercentageResolutionHeight);
-            }
-
-            // Compute y margin offset with margin collapse.
-            //
-            // This must use the *collapsed* top margin set (the child's collapsed-through margins
-            // combined with the child's own top margin), not Layout.margin, which reports the
-            // child's own margin only (BK-10). Upstream computes this from `top_margin_set`.
-            float yMarginOffset;
-            if (isCollapsingWithFirstMarginSet && ownMarginsCollapseWithChildren.start) {
-                yMarginOffset = 0f;
-            } else {
-                yMarginOffset = activeCollapsibleMarginSet.copy()
-                                                          .collapseWithSet(topMarginSet).resolve();
-            }
-
-            item.canBeCollapsedThrough = itemOutput.marginsCanCollapseThrough();
-
-            // An in-flow item's static position is never read (only an out-of-flow child needs
-            // one, and that is filled in above), so it is not recomputed here.
-            float y = committedYOffset + insetOffsetY + yMarginOffset;
-            if (avoidsFloats) {
-                // A box beside floats starts at the content slot's top edge. Its top margin may
-                // overlap the float, matching CSS's float-avoidance rules; margin collapsing
-                // around a pushed-down box is simplified in this batch (TODO).
-                y = floatSlotY + insetOffsetY;
-            }
-
-            // Calculate the x position. A non-stretch justify-self aligns the item's margin box
-            // within its alignment container and takes precedence over legacy text-align, but
-            // auto margins take precedence over both: they have already absorbed the free space,
-            // and the historical auto-margin placement below is the result the spec expects for
-            // that case (upstream #1250).
-            float itemOuterWidth = finalSize.width + resolvedMargin.left + resolvedMargin.right;
-            float freeSpace = containerInnerWidth - itemOuterWidth;
-            boolean hasAutoXMargin = autoMarginLeft || autoMarginRight;
-            float x;
-
-            if (nonStretchJustifySelf != null && !hasAutoXMargin) {
-                // A safe value falls back to start when the margin box overflows the containing
-                // block; otherwise the safety modifier is dropped (upstream #952).
-                AlignItems keyword = AlignmentHelper.resolveSelfSafety(nonStretchJustifySelf, freeSpace < 0f);
-                float offset = switch (keyword) {
-                    // Centring is direction-independent...
-                    case CENTER -> freeSpace / 2f;
-                    // ...whereas start/end are logical edges: in RTL start is the right edge.
-                    case END, FLEX_END, SELF_END -> isRtl ? 0f : freeSpace;
-                    default -> isRtl ? freeSpace : 0f;
-                };
-                x = contentBoxInset.left + resolvedMargin.left + insetOffsetX + offset;
-            } else if (isRtl) {
-                // RTL: Default alignment is to the right (START in RTL)
-                // Calculate x so item aligns to right edge by default
-                x = contentBoxInset.left + freeSpace + resolvedMargin.left + insetOffsetX;
-
-                // Apply text alignment adjustments for RTL. Text-align only applies when no
-                // non-stretch justify-self took over the inline-axis alignment.
-                if (nonStretchJustifySelf == null && itemOuterWidth < containerInnerWidth) {
-                    switch (textAlign) {
-                        case LEFT:
-                        case END:
-                            // Align to left (end in RTL) - subtract freeSpace from the right-aligned position
-                            x = contentBoxInset.left + resolvedMargin.left + insetOffsetX;
-                            break;
-                        case CENTER:
-                            // Center alignment
-                            x = contentBoxInset.left + freeSpace / 2 + resolvedMargin.left + insetOffsetX;
-                            break;
-                        default:
-                            // START, RIGHT, or default - stay right-aligned (already calculated above)
-                            break;
-                    }
-                }
-            } else {
-                // LTR: Default alignment is to the left
-                x = contentBoxInset.left + insetOffsetX + resolvedMargin.left;
-
-                // Apply text alignment adjustments for LTR. Text-align only applies when no
-                // non-stretch justify-self took over the inline-axis alignment.
-                if (nonStretchJustifySelf == null && itemOuterWidth < containerInnerWidth) {
-                    switch (textAlign) {
-                        case RIGHT:
-                        case END:
-                            x += freeSpace;
-                            break;
-                        case CENTER:
-                            x += freeSpace / 2;
-                            break;
-                        default:
-                            break;
-                    }
-                }
-            }
-
-            if (avoidsFloats) {
-                // BfcSlot already accounts for the box's non-auto margins; only resolved auto
-                // margins and the relative inset are added here. RTL mirrors the slot's left
-                // border edge around the border-box width.
-                float extraLeft = resolvedMargin.left - nonAutoMarginLeft;
-                float extraRight = resolvedMargin.right - nonAutoMarginRight;
-                x = isRtl
-                    ? floatSlotX + floatSlotWidth - finalSize.width - extraRight + insetOffsetX
-                    : floatSlotX + extraLeft + insetOffsetX;
-            }
-
-            if (childBlockContext != null && childBlockContext.hasFloatedContentContribution()) {
-                // Floats placed by a same-BFC child are relative to its border top; merge them
-                // into this block in this block's local coordinate space. A child with no floats
-                // must not contribute its y position.
-                blockContext.addChildFloatedContentHeightContribution(
-                    y - insetOffsetY + childBlockContext.floatedContentHeightContribution());
-            }
-
-            // A block container's first baseline is the first baseline of its first in-flow child
-            // that has one. The child's relative offset does not affect it: y includes
-            // insetOffsetY, so the baseline location subtracts it again (upstream #996 added the
-            // propagation, #1323 removed the relative offset). Scroll-container children are
-            // clamped to their border box, and synthesize a baseline at the border-box bottom edge
-            // when they report none (upstream #1126 / #1323 BaselineHelper).
-            if (Float.isNaN(firstBaseline)) {
-                firstBaseline = BaselineHelper.childFirstBaseline(
-                    itemOutput, y - insetOffsetY, item.overflow.y.isScrollContainer());
-            }
-
-            FloatSize scrollbarSize = scrollbarSize(item);
-
-            // The child's own scrollable overflow is carried into its layout so that this
-            // container can fold it into its own contribution (SO-01): the value is relative to
-            // the child's client area and is moved into border-box coordinates when the container
-            // accumulates it.
-            Layout layout = new Layout(
+            // Only committed to the tree for a final layout (see the commit loop in compute, upstream #971).
+            item.finalLayout = new Layout(
                 item.order,
-                new FloatPoint(x, y),
+                new FloatPoint(x + insetOffset.x, y + insetOffset.y),
                 finalSize,
                 itemOutput.contentSize(),
                 itemOutput.scrollableOverflow(),
-                scrollbarSize,
+                scrollbarSize(item),
                 item.border,
                 item.padding,
                 resolvedMargin
             );
 
-            // Defer the tree write until the caller has been confirmed to want a final layout
-            // (see the commit loop in compute). Upstream #971 (BK-01).
-            item.finalLayout = layout;
-
-            // A box that had to move below a float no longer has a top margin adjoining the
-            // container's top strut (the simplified form of upstream #1046's forced clearance).
-            if (pushedBelowFloat) {
-                isCollapsingWithFirstMarginSet = false;
-            }
-
-            // Update first_child_top_margin_set
+            // The top margin of a box that is separated from the boxes before it by a float does not collapse with
+            // the top margin of the container.
+            if (isPushedBelowFloat || hasClearance) isCollapsingWithFirstMarginSet = false;
             if (isCollapsingWithFirstMarginSet) {
+                firstChildTopMarginSet.collapseWithSet(topMarginSet);
                 if (item.canBeCollapsedThrough) {
-                    firstChildTopMarginSet
-                        .collapseWithSet(topMarginSet)
-                        .collapseWithSet(bottomMarginSet);
+                    firstChildTopMarginSet.collapseWithSet(bottomMarginSet);
                 } else {
-                    firstChildTopMarginSet.collapseWithSet(topMarginSet);
                     isCollapsingWithFirstMarginSet = false;
                 }
             }
 
-            // Update active_collapsible_margin_set
             if (item.canBeCollapsedThrough) {
                 activeCollapsibleMarginSet
                     .collapseWithSet(topMarginSet)
                     .collapseWithSet(bottomMarginSet);
                 yOffsetForAbsolute = committedYOffset + finalSize.height + yMarginOffset;
             } else {
-                committedYOffset += finalSize.height + yMarginOffset;
-                activeCollapsibleMarginSet = bottomMarginSet;
+                committedYOffset = y + finalSize.height;
+                activeMarginsHaveClearance = hasClearance && itemOutput.marginsCanCollapseThrough();
+                if (activeMarginsHaveClearance) {
+                    // The border edge of the empty box is where its top margin ends within its collapsed margins.
+                    committedYOffset -= topMarginSet.resolve();
+                    activeCollapsibleMarginSet = topMarginSet.collapseWithSet(bottomMarginSet);
+                } else {
+                    activeCollapsibleMarginSet = bottomMarginSet;
+                }
                 yOffsetForAbsolute = committedYOffset + activeCollapsibleMarginSet.resolve();
                 allChildrenCanBeCollapsedThrough = false;
-            }
-            if (avoidsFloats) {
-                // A slot-pushed box must still advance the cursor; otherwise the next sibling
-                // would be placed above it. Margin collapsing around such a box is simplified.
-                committedYOffset = Math.max(committedYOffset, floatSlotY + finalSize.height);
-                yOffsetForAbsolute = Math.max(
-                    yOffsetForAbsolute,
-                    floatSlotY + finalSize.height + activeCollapsibleMarginSet.resolve()
-                );
+                blockContext.commitMargins();
             }
         }
 
+        // Margins that collapsed through all children into the top margin of the container are not added to its bottom
+        // as well. BK-11 / upstream #1397.
+        float bottomYMarginOffset;
         CollapsibleMarginSet lastChildBottomMarginSet = activeCollapsibleMarginSet;
-        // When the first child's margins collapse through this box and this box has no top
-        // border/padding, they were already folded into the box's own top margin set, so they
-        // must not also be added to its bottom (they are not adjoining the box's bottom edge).
-        // BK-11 / upstream #1397.
-        boolean firstChildMarginSetCollapsedThrough =
-            isCollapsingWithFirstMarginSet && ownMarginsCollapseWithChildren.start;
-        float bottomYMarginOffset = (ownMarginsCollapseWithChildren.end || firstChildMarginSetCollapsedThrough)
-                                    ? 0f
-                                    : lastChildBottomMarginSet.resolve();
+        if (activeMarginsHaveClearance) {
+            bottomYMarginOffset = activeCollapsibleMarginSet.resolve();
+            lastChildBottomMarginSet = CollapsibleMarginSet.zero();
+        } else if (ownMarginsCollapseWithChildren.end
+                   || isCollapsingWithFirstMarginSet && ownMarginsCollapseWithChildren.start) {
+            bottomYMarginOffset = 0f;
+        } else {
+            bottomYMarginOffset = activeCollapsibleMarginSet.resolve();
+        }
 
         committedYOffset += contentBoxInset.bottom + bottomYMarginOffset;
         float contentHeight = Math.max(0f, committedYOffset);
@@ -2281,424 +1819,228 @@ public class BlockComputer {
             firstChildTopMarginSet,
             lastChildBottomMarginSet,
             allChildrenCanBeCollapsedThrough,
-            firstBaseline,
-            blockContext.floatedContentHeightContribution()
+            firstBaseline
         );
     }
 
     /**
-     * Resolves the inline-axis offset of a relatively positioned box (CSS 2.2 9.4.3).
-     *
-     * <p>Percentages that cannot be resolved behave as auto. When both insets are non-auto,
-     * {@code left} wins in LTR and {@code right} wins in RTL (upstream #1305's shared resolver).</p>
+     * Whether a box with this style keeps its floats and the margins of its children to itself. A box that is not laid
+     * out by its block container, a flex item for example, does so regardless of its style.
      */
-    private static float relativeInsetX(
-        TaffyRect<LengthPercentageAuto> inset, float basis, boolean rtl) {
-        float left = inset.left.maybeResolve(basis);
-        float right = inset.right.maybeResolve(basis);
-        if (rtl) {
-            return !Float.isNaN(right) ? -right : (!Float.isNaN(left) ? left : 0f);
+    private static boolean establishesBlockFormattingContext(TaffyStyle style) {
+        TaffyPoint<Overflow> overflow = style.getOverflow();
+        AlignContent alignContent = style.getAlignContent();
+        return style.getDisplay() == TaffyDisplay.FLOW_ROOT
+            || overflow.x.isScrollContainer()
+            || overflow.y.isScrollContainer()
+            || style.getContain().establishesIndependentFormattingContext()
+            || !AlignmentHelper.isUnset(alignContent) && !AlignmentHelper.isNormal(alignContent);
+    }
+
+    /**
+     * Vertical available space in block flow is indefinite, which is represented as max-content. Under min-content the
+     * auto rows of a grid that contain nothing but scroll containers would collapse. BK-15(b) / upstream #965.
+     */
+    private static TaffySize<AvailableSpace> blockAvailableSpace(float width) {
+        return new TaffySize<>(AvailableSpace.definite(width), AvailableSpace.maxContent());
+    }
+
+    /** Lays out a float at its shrink-to-fit size and places it beside the floats before it (CSS 2.2 section 9.5.1). */
+    private void layoutFloat(
+        BlockItem item, RunMode runMode, float minY, boolean adjoinsTopMargin, float containerInnerWidth,
+        FloatSize parentSize, FloatRect margin, boolean isRtl, BlockContext blockContext) {
+        float availableWidth = Math.max(0f, containerInnerWidth - margin.horizontalAxisSum());
+        AvailableSpace available = AvailableSpace.definite(availableWidth);
+        float knownWidth = NaN;
+        SizingKeyword.Resolution keyword = SizingKeyword.resolve(item.widthStyle, availableWidth, containerInnerWidth);
+        if (keyword != null && keyword.isMeasure()) {
+            available = keyword.getMeasureAvailableSpace();
+        } else if (keyword != null) {
+            knownWidth = TaffyMath.clamp(keyword.getExactValue(), item.minSize.width, item.maxSize.width);
+            available = AvailableSpace.definite(knownWidth);
         }
-        return !Float.isNaN(left) ? left : (!Float.isNaN(right) ? -right : 0f);
+        float knownHeight = TaffyMath.maybeClamp(
+            resolveStretchHeight(item.heightStyle, parentSize.height, margin.top, margin.bottom, TaffyLine.FALSE),
+            item.minSize.height, item.maxSize.height);
+        // A minimum height is a minimum for the auto width as well through the aspect ratio (block-aspect-ratio-025).
+        if (item.widthIsAuto && Float.isNaN(item.size.width) && !Float.isNaN(item.minSize.height * item.aspectRatio)) {
+            float contentWidth = layoutComputer.measureChildSize(
+                item.nodeId, new FloatSize(NaN, knownHeight), parentSize,
+                new TaffySize<>(available, AvailableSpace.maxContent()), SizingMode.INHERENT_SIZE, RequestedAxis.HORIZONTAL,
+                TaffyLine.FALSE);
+            knownWidth = TaffyMath.clamp(
+                Math.max(contentWidth, item.minSize.height * item.aspectRatio), item.minSize.width, item.maxSize.width);
+        }
+
+        LayoutOutput output = layoutComputer.performChildLayout(
+            item.nodeId,
+            new FloatSize(knownWidth, knownHeight),
+            parentSize,
+            new TaffySize<>(available, AvailableSpace.maxContent()),
+            SizingMode.INHERENT_SIZE,
+            TaffyLine.FALSE,
+            runMode
+        );
+        FloatSize size = output.size();
+        FloatContext.Direction direction = item.floatStyle == TaffyFloat.LEFT
+            ? FloatContext.Direction.LEFT : FloatContext.Direction.RIGHT;
+        // Negative margins can make the margin box negative, but then it takes up no space.
+        FloatContext.FloatPlacement placement = blockContext.placeFloatedBox(
+            Math.max(0f, size.width + margin.horizontalAxisSum()),
+            Math.max(0f, size.height + margin.verticalAxisSum()),
+            minY, direction, item.clear);
+        if (adjoinsTopMargin) blockContext.addAdjoiningFloat(direction);
+
+        // A relative inset does not affect the boxes that avoid the float (CSS 2.2 section 9.4.3).
+        FloatPoint insetOffset = item.position == TaffyPosition.RELATIVE
+            ? LayoutComputer.relativeOffset(item.inset, parentSize, isRtl)
+            : ZERO_POINT;
+        item.finalLayout = new Layout(
+            item.order,
+            new FloatPoint(
+                placement.x() + margin.left + insetOffset.x,
+                placement.y() + margin.top + insetOffset.y),
+            size,
+            output.contentSize(),
+            output.scrollableOverflow(),
+            scrollbarSize(item),
+            item.border,
+            item.padding,
+            margin
+        );
     }
 
     /**
-     * Resolves the block-axis offset of a relatively positioned box: {@code top} wins over
-     * {@code bottom} when both are non-auto.
+     * Finds the highest place at or below {@code minY} where the item fits beside the floats. The item is laid out to
+     * find out how tall it is, because a taller item may reach down to more floats, which leave less space for it.
      */
-    private static float relativeInsetY(
-        TaffyRect<LengthPercentageAuto> inset, float basis) {
-        float top = inset.top.maybeResolve(basis);
-        float bottom = inset.bottom.maybeResolve(basis);
-        return !Float.isNaN(top) ? top : (!Float.isNaN(bottom) ? -bottom : 0f);
+    private BfcSlot findSlotBesideFloats(
+        BlockItem item, RunMode runMode, float minY, float minAutoWidth,
+        float marginLeft, float marginRight, float marginTop, float marginBottom,
+        float containerInnerWidth, FloatSize parentSize, TaffyLine<Boolean> childrenMarginsAdjoinOwnEdges,
+        boolean resolvesOwnWidth, boolean fitsContent, TaffyDirection direction, BlockContext blockContext) {
+        float minHeight = TaffyMath.maybeClamp(item.size.height, item.minSize.height, item.maxSize.height);
+        if (Float.isNaN(minHeight)) minHeight = item.minSize.height;
+        minHeight = Float.isNaN(minHeight)
+            ? item.paddingBorderSum.height : Math.max(minHeight, item.paddingBorderSum.height);
+
+        int afterSegment = FloatContext.NO_REGION;
+        while (true) {
+            BfcSlot first = blockContext.findBfcSlot(
+                minY, minHeight, marginLeft, marginRight, direction, item.clear, afterSegment);
+            if (!first.hasSegment()) return first;
+
+            BfcSlot slot = first;
+            while (fitsInSlot(item, slot, minAutoWidth)) {
+                if (slot.height() == Float.POSITIVE_INFINITY && !resolvesOwnWidth) return slot;
+
+                float stretchWidth = Math.max(slot.stretchWidth(), minAutoWidth);
+                FloatSize known = resolveKnownDimensions(item, stretchWidth, marginTop, marginBottom,
+                    containerInnerWidth, parentSize, childrenMarginsAdjoinOwnEdges, resolvesOwnWidth, fitsContent);
+                FloatSize size = layoutComputer.performChildLayout(
+                    item.nodeId, known, parentSize, blockAvailableSpace(stretchWidth),
+                    SizingMode.INHERENT_SIZE, TaffyLine.FALSE, runMode).size();
+                if (resolvesOwnWidth && size.width > slot.borderWidth() + FloatContext.FIT_TOLERANCE) break;
+                if (size.height <= slot.height()) return slot;
+
+                BfcSlot taller = blockContext.findBfcSlot(
+                    minY, Math.max(size.height, minHeight), marginLeft, marginRight, direction, item.clear, afterSegment);
+                boolean isNarrower = Math.max(taller.stretchWidth(), minAutoWidth) < stretchWidth;
+                if (!isNarrower && fitsInSlot(item, taller, minAutoWidth)
+                    && !(resolvesOwnWidth && size.width > taller.borderWidth() + FloatContext.FIT_TOLERANCE)) {
+                    return taller;
+                }
+                if (!isNarrower) break;
+                slot = taller;
+            }
+            afterSegment = first.segmentId();
+        }
     }
 
-    /**
-     * Lays out a container's absolutely positioned children and accumulates the scrollable
-     * overflow they contribute to it (P4/SO-01/SO-02, upstream #1118).
-     *
-     * <p>An out-of-flow child is positioned against the container's positioning area, which is
-     * its client area (border box less border and scrollbar gutters), so its contribution
-     * location is the child's border-box origin in that frame. The container description
-     * therefore carries no padding of its own and the child's margin is not part of the reachable
-     * region (upstream's out-of-flow pass describes both as zero).</p>
-     *
-     * @param items        the container's block items
-     * @param areaSize     the container's final border-box size
-     * @param areaInset    the inset of the positioning area within the border box
-     * @param overflowContainer the container description used for the contributions
-     * @return the union of the children's overflow contributions and their legacy content-size
-     *         extent, both measured in the containing-block frame
-     */
-    private OutOfFlowOverflow performAbsoluteLayoutOnChildren(
-        List<BlockItem> items,
-        FloatSize areaSize,
-        FloatRect areaInset,
-        TaffyPoint<Overflow> containerOverflow,
-        ScrollableOverflowUtil.Container overflowContainer) {
+    private static boolean fitsInSlot(BlockItem item, BfcSlot slot, float minAutoWidth) {
+        float width = Float.isNaN(item.size.width) ? Math.max(slot.stretchWidth(), minAutoWidth) : item.size.width;
+        width = Math.max(
+            TaffyMath.clamp(width, item.minSize.width, item.maxSize.width),
+            item.paddingBorderSum.width);
+        return width <= slot.borderWidth() + FloatContext.FIT_TOLERANCE;
+    }
 
-        TaffyTree tree = layoutComputer.getTree();
-        float areaWidth = areaSize.width - areaInset.left - areaInset.right;
-        float areaHeight = areaSize.height - areaInset.top - areaInset.bottom;
+    /** The dimensions of an in-flow item that follow from its style and the width it can stretch to. */
+    private FloatSize resolveKnownDimensions(
+        BlockItem item, float stretchWidth, float marginTop, float marginBottom, float containerInnerWidth,
+        FloatSize parentSize, TaffyLine<Boolean> childrenMarginsAdjoinOwnEdges,
+        boolean resolvesOwnWidth, boolean fitsContent) {
+        // A table is as wide as its content and a replaced element has a width of its own (CSS2 section 10.3.3).
+        if (resolvesOwnWidth) return new FloatSize(NaN, NaN);
 
-        FloatRect accumulatedOverflow = FloatRect.zero();
-        FloatSize contentSize = FloatSize.zero();
-
-        for (int itemIndex = 0, itemCount = items.size(); itemIndex < itemCount; itemIndex++) {
-            BlockItem item = items.get(itemIndex);
-            if (!item.position.isOutOfFlow()) continue;
-
-            TaffyStyle childStyle = tree.getStyle(item.nodeId);
-            if (childStyle.getBoxGenerationMode() == BoxGenerationMode.NONE) continue;
-
-            // An `auto` size of an absolutely positioned *replaced* element resolves to its
-            // intrinsic size instead of being stretched between its insets
-            // (https://www.w3.org/TR/CSS22/visudet.html#abs-replaced-width and
-            // #abs-replaced-height). Upstream #1203 (b52be36a); #1256 later clarified that this
-            // uses the replaced flag (not the broader compressible-replaced one), matching the
-            // ST-05 split.
-            boolean isReplaced = childStyle.getItemIsReplaced();
-
-            Float aspectRatio = childStyle.getAspectRatio();
-
-            // Get margin style - need to track which are auto
-            TaffyRect<LengthPercentageAuto> marginStyle = childStyle.getMargin();
-            FloatRect marginOpt = Resolve.maybeResolveRectLpa(marginStyle, areaWidth);
-            FloatRect itemPadding = Resolve.resolveRectOrZero(childStyle.getPadding(), areaWidth);
-            FloatRect itemBorder = Resolve.resolveRectOrZero(childStyle.getBorder(), areaWidth);
-            FloatSize paddingBorderSum = new FloatSize(
-                itemPadding.left + itemPadding.right + itemBorder.left + itemBorder.right,
-                itemPadding.top + itemPadding.bottom + itemBorder.top + itemBorder.bottom
-            );
-
-            FloatSize boxSizingAdj = childStyle.getBoxSizing() == BoxSizing.CONTENT_BOX
-                                     ? paddingBorderSum
-                                     : new FloatSize(0f, 0f);
-
-            // Resolve inset
-            TaffyRect<LengthPercentageAuto> insetStyle = childStyle.getInset();
-            float left = insetStyle.left.maybeResolve(areaWidth);
-            float right = insetStyle.right.maybeResolve(areaWidth);
-            float top = insetStyle.top.maybeResolve(areaHeight);
-            float bottom = insetStyle.bottom.maybeResolve(areaHeight);
-
-            // Compute size from style. The aspect ratio is applied after the specified size has
-            // been clamped in its own axis, and min/max are not transferred across axes (see the
-            // note in compute()).
-            FloatSize size2 = Resolve.maybeResolveSize(childStyle.getSize(), new FloatSize(areaWidth, areaHeight));
-            FloatSize styleSize = maybeAdd(size2, boxSizingAdj);
-            FloatSize size1 = Resolve.maybeResolveSize(childStyle.getMinSize(), new FloatSize(areaWidth, areaHeight));
-            FloatSize minSz = maybeAdd(Resolve.maybeApplyAspectRatio(size1, aspectRatio), boxSizingAdj);
-            minSz = maybeMax(minSz, paddingBorderSum);
-            FloatSize size = Resolve.maybeResolveSize(childStyle.getMaxSize(), new FloatSize(areaWidth, areaHeight));
-            FloatSize maxSz = maybeAdd(Resolve.maybeApplyAspectRatio(size, aspectRatio), boxSizingAdj);
-
-            FloatSize knownDimensions = maybeClamp(styleSize, minSz, maxSz);
-            // A missing axis is transferred through the ratio from the other axis' used size. When
-            // the other axis is not specified either, a definite max constraint is used as the
-            // basis: an absolutely positioned box with `max-height: 100%` and no size transfers
-            // that bound into its inline size (WPT abspos-008/014).
-            boolean widthFromAspectRatio = false;
-            boolean heightFromAspectRatio = false;
-            if (aspectRatio != null && !Float.isNaN(aspectRatio)) {
-                // A percentage max constraint also acts as a definite used size when no size is
-                // specified: an absolutely positioned box with `max-height: 100%` and no height
-                // transfers that bound into its inline size (WPT abspos-008/014). A length max
-                // constraint is only a cap and does not transfer (the generated upstream
-                // block_absolute_aspect_ratio_fill_max_* fixtures pin that behaviour).
-                float basisWidth = knownDimensions.width;
-                float basisHeight = knownDimensions.height;
-                if (Float.isNaN(basisHeight) && childStyle.getMaxSize().height.isPercent()) {
-                    basisHeight = maxSz.height;
-                }
-                if (Float.isNaN(basisWidth) && childStyle.getMaxSize().width.isPercent()) {
-                    basisWidth = maxSz.width;
-                }
-                FloatSize contentBasis = new FloatSize(basisWidth - boxSizingAdj.width,
-                    basisHeight - boxSizingAdj.height);
-                FloatSize transferred = maybeAdd(
-                    Resolve.maybeApplyAspectRatio(contentBasis, aspectRatio), boxSizingAdj);
-                FloatSize next = new FloatSize(
-                    !Float.isNaN(knownDimensions.width) ? knownDimensions.width : transferred.width,
-                    !Float.isNaN(knownDimensions.height) ? knownDimensions.height : transferred.height
-                );
-                widthFromAspectRatio = Float.isNaN(knownDimensions.width) && !Float.isNaN(next.width);
-                heightFromAspectRatio = Float.isNaN(knownDimensions.height) && !Float.isNaN(next.height);
-                knownDimensions = maybeMax(maybeClamp(next, minSz, maxSz), paddingBorderSum);
-            }
-
-            // For calculating width from inset, use non-auto margins only
-            float nonAutoMarginLeft = Float.isNaN(marginOpt.left) ? 0f : marginOpt.left;
-            float nonAutoMarginRight = Float.isNaN(marginOpt.right) ? 0f : marginOpt.right;
-            float nonAutoMarginTop = Float.isNaN(marginOpt.top) ? 0f : marginOpt.top;
-            float nonAutoMarginBottom = Float.isNaN(marginOpt.bottom) ? 0f : marginOpt.bottom;
-
-            // An auto size is the stretch-fit size only when both insets are set and the
-            // self-alignment in that axis stretches: explicit 'stretch', or 'normal' for a
-            // non-replaced box (https://www.w3.org/TR/css-position-3/#abspos-auto-size). A
-            // replaced element's auto size stays its intrinsic size (upstream #1203).
-            // Upstream #1206 (a4dff69e).
-            if (isStretchSized(item.staticAlignX, left, right, isReplaced)
-                && Float.isNaN(knownDimensions.width)) {
-                float newWidth = areaWidth - nonAutoMarginLeft - nonAutoMarginRight - left - right;
-                knownDimensions = new FloatSize(Math.max(newWidth, 0f), knownDimensions.height);
-                knownDimensions = maybeClamp(Resolve.maybeApplyAspectRatio(knownDimensions, aspectRatio), minSz, maxSz);
-            }
-
-            if (isStretchSized(item.staticAlignY, top, bottom, isReplaced)
-                && Float.isNaN(knownDimensions.height)) {
-                float newHeight = areaHeight - nonAutoMarginTop - nonAutoMarginBottom - top - bottom;
-                knownDimensions = new FloatSize(knownDimensions.width, Math.max(newHeight, 0f));
-                knownDimensions = maybeClamp(Resolve.maybeApplyAspectRatio(knownDimensions, aspectRatio), minSz, maxSz);
-            }
-
-            TaffySize<AvailableSpace> availableSpace = new TaffySize<>(
-                AvailableSpace.definite(TaffyMath.clamp(areaWidth, minSz.width, maxSz.width)),
-                AvailableSpace.definite(TaffyMath.clamp(areaHeight, minSz.height, maxSz.height))
-            );
-
-            LayoutOutput measuredOutput = layoutComputer.performChildLayout(
-                item.nodeId,
-                knownDimensions,
-                new FloatSize(areaWidth, areaHeight),
-                availableSpace,
-                SizingMode.CONTENT_SIZE,
-                new TaffyLine<>(false, false)
-            );
-
-            // css-sizing-4 automatic minimum size, out-of-flow flavour: an axis transferred
-            // through the ratio is floored by the content-based minimum (min-content inline, the
-            // content height in the block axis) unless an explicit min-size overrides it.
-            // WPT abspos-012/013 need the content floors, abspos-008/014 the transferred bound.
-            boolean autoMinimumSizeApplies =
-                !childStyle.getOverflow().x.isScrollContainer()
-                && !childStyle.getOverflow().y.isScrollContainer();
-            // "auto" is the initial min-* value and enables the floor; an explicit
-            // min-width/min-height (even 0) disables it. Resolving to NaN cannot tell the two
-            // apart, so the style's own axis value is what decides (WPT abspos-017/018).
-            boolean autoMinWidth = childStyle.getMinSize().width.isAuto();
-            boolean autoMinHeight = childStyle.getMinSize().height.isAuto();
-            FloatSize knownWithFloor = knownDimensions;
-            if (widthFromAspectRatio
-                && autoMinimumSizeApplies
-                && autoMinWidth) {
-                FloatSize minContent = layoutComputer.measureChildSize(
+        TaffyLine<Boolean> marginsAreCollapsible = item.isInSameBfc ? TaffyLine.TRUE : TaffyLine.FALSE;
+        // The auto width of a box with a justify-self other than normal and stretch is its fit-content width (#1250).
+        TaffyDimension widthStyle = fitsContent && item.widthIsAuto ? TaffyDimension.fitContent() : item.widthStyle;
+        SizingKeyword.Resolution keyword = SizingKeyword.resolve(widthStyle, stretchWidth, containerInnerWidth);
+        float width = item.size.width;
+        if (Float.isNaN(width) && keyword != null) {
+            width = keyword.isExact()
+                ? keyword.getExactValue()
+                : layoutComputer.measureChildSize(
                     item.nodeId,
                     new FloatSize(NaN, NaN),
-                    new FloatSize(areaWidth, areaHeight),
-                    new TaffySize<>(AvailableSpace.minContent(), AvailableSpace.maxContent()),
+                    parentSize,
+                    new TaffySize<>(keyword.getMeasureAvailableSpace(), AvailableSpace.maxContent()),
                     SizingMode.INHERENT_SIZE,
-                    new TaffyLine<>(false, false)
-                );
-                if (!Float.isNaN(minContent.width)) {
-                    knownWithFloor = new FloatSize(
-                        Math.max(Math.max(knownWithFloor.width, minContent.width), paddingBorderSum.width),
-                        knownWithFloor.height);
-                }
+                    RequestedAxis.HORIZONTAL,
+                    marginsAreCollapsible);
+        }
+        if (Float.isNaN(width)) width = stretchWidth;
+        // A definite block-axis min/max transfers through the ratio to constrain an auto
+        // or intrinsic inline size (css-sizing-4 transferred constraints): a box with
+        // `max-height: 100px; aspect-ratio: 1` and a max-content inline size is 100px
+        // wide, and `max-height: 40px; min-width: 100px` with the same ratio is 100px
+        // wide (the transferred cap lowers the stretch width to 40px, the explicit
+        // min-width then raises it back to 100px). Chrome never transfers the inline
+        // min/max into the block axis, so the reverse is deliberately not done.
+        if (Float.isNaN(item.size.width) && !Float.isNaN(item.aspectRatio)) {
+            if (!Float.isNaN(item.maxSize.height)) {
+                width = Math.min(width, item.maxSize.height * item.aspectRatio);
             }
-            if (heightFromAspectRatio
-                && autoMinimumSizeApplies
-                && autoMinHeight) {
-                FloatSize contentHeightProbe = layoutComputer.measureChildSize(
-                    item.nodeId,
-                    new FloatSize(!Float.isNaN(knownWithFloor.width) ? knownWithFloor.width : NaN, NaN),
-                    new FloatSize(areaWidth, areaHeight),
-                    new TaffySize<>(
-                        !Float.isNaN(knownWithFloor.width)
-                            ? AvailableSpace.definite(knownWithFloor.width)
-                            : AvailableSpace.maxContent(),
-                        AvailableSpace.maxContent()),
-                    SizingMode.INHERENT_SIZE,
-                    new TaffyLine<>(false, false)
-                );
-                if (!Float.isNaN(contentHeightProbe.height)) {
-                    knownWithFloor = new FloatSize(knownWithFloor.width,
-                        Math.max(Math.max(knownWithFloor.height, contentHeightProbe.height),
-                            paddingBorderSum.height));
-                }
+            if (!Float.isNaN(item.minSize.height)) {
+                width = Math.max(width, item.minSize.height * item.aspectRatio);
             }
-            knownDimensions = maybeClamp(knownWithFloor, minSz, maxSz);
-            knownDimensions = new FloatSize(Math.max(knownDimensions.width, paddingBorderSum.width),
-                Math.max(knownDimensions.height, paddingBorderSum.height));
-
-            FloatSize finalSize = maybeClamp(
-                new FloatSize(
-                    Float.isNaN(knownDimensions.width) ? measuredOutput.size().width : knownDimensions.width,
-                    Float.isNaN(knownDimensions.height) ? measuredOutput.size().height : knownDimensions.height
-                ),
-                minSz, maxSz
-            );
-
-            // Ensure final size is at least padding + border
-            finalSize = new FloatSize(
-                Math.max(finalSize.width, paddingBorderSum.width),
-                Math.max(finalSize.height, paddingBorderSum.height)
-            );
-
-            // PA-05: when an axis had to be sized from content, the measured output was produced
-            // against an indefinite containing block. Re-run the child layout with the definite
-            // final size so percentage sizes in its subtree resolve against it; the returned
-            // output supplies the content size (and the descendant layouts) used below, while the
-            // final size, auto margins and location keep using `finalSize`.
-            LayoutOutput output = layoutComputer.performDefiniteAbsoluteChildLayout(
+        }
+        width = TaffyMath.clamp(width, item.minSize.width, item.maxSize.width);
+        // css-sizing-4 automatic minimum size: an inline size transferred from the block
+        // size is floored by the item's min-content contribution unless its own min-width
+        // overrides the automatic minimum. (WPT block-aspect-ratio-015/056/057.)
+        if (item.widthFromAspectRatio
+            && !item.overflow.x.isScrollContainer()
+            && !item.overflow.y.isScrollContainer()
+            && (Float.isNaN(item.minSize.width)
+                || item.minSize.width <= item.paddingBorderSum.width)) {
+            float minContentWidth = layoutComputer.measureChildSize(
                 item.nodeId,
-                knownDimensions,
-                finalSize,
-                new FloatSize(areaWidth, areaHeight),
-                availableSpace,
-                SizingMode.CONTENT_SIZE,
-                measuredOutput
-            );
-
-            // Calculate non-auto margin (only count if inset is set on that side)
-            FloatRect nonAutoMargin = new FloatRect(
-                Float.isNaN(left) ? 0f : nonAutoMarginLeft,
-                Float.isNaN(right) ? 0f : nonAutoMarginRight,
-                Float.isNaN(top) ? 0f : nonAutoMarginTop,
-                Float.isNaN(bottom) ? 0f : nonAutoMarginBottom
-            );
-
-            // Auto margins only absorb free space in an axis where *both* insets are non-auto.
-            // With one (or no) inset the axis is over-constrained, so an auto margin resolves to
-            // zero instead of inflating towards the one set inset. The free space is measured
-            // against the positioning area, and a margin only counts when its own inset is set
-            // (nonAutoMargin). Upstream #1202 (3307c7e0).
-            float freeSpaceX = !Float.isNaN(left) && !Float.isNaN(right)
-                               ? areaWidth - left - right - finalSize.width
-                                 - nonAutoMargin.left - nonAutoMargin.right
-                               : 0f;
-            float freeSpaceY = !Float.isNaN(top) && !Float.isNaN(bottom)
-                               ? areaHeight - top - bottom - finalSize.height
-                                 - nonAutoMargin.top - nonAutoMargin.bottom
-                               : 0f;
-
-            // Calculate auto margin size against the free space left by the *used* (clamped) size.
-            // BK-07 / upstream #1096.
-            float autoMarginSizeX = calcAutoMarginSize(marginOpt.left, marginOpt.right, freeSpaceX);
-
-            float autoMarginSizeY = calcAutoMarginSize(marginOpt.top, marginOpt.bottom, freeSpaceY);
-
-            FloatRect autoMargin = new FloatRect(
-                Float.isNaN(marginOpt.left) ? autoMarginSizeX : 0f,
-                Float.isNaN(marginOpt.right) ? autoMarginSizeX : 0f,
-                Float.isNaN(marginOpt.top) ? autoMarginSizeY : 0f,
-                Float.isNaN(marginOpt.bottom) ? autoMarginSizeY : 0f
-            );
-
-            FloatRect resolvedMargin = new FloatRect(
-                Float.isNaN(marginOpt.left) ? autoMargin.left : marginOpt.left,
-                Float.isNaN(marginOpt.right) ? autoMargin.right : marginOpt.right,
-                Float.isNaN(marginOpt.top) ? autoMargin.top : marginOpt.top,
-                Float.isNaN(marginOpt.bottom) ? autoMargin.bottom : marginOpt.bottom
-            );
-
-            // Position the margin box within the inset-modified containing block
-            // (https://www.w3.org/TR/css-position-3/#abspos-alignment). With both insets auto the
-            // box is aligned within its static-position rectangle, and the 'safe' overflow-position
-            // keyword can fall back to the IMCB start edge (OF-06 / upstream #1267).
-            boolean rtl = overflowContainer.reversedX();
-            float staticY = item.staticPosition.y - areaInset.top;
-            float x = areaInset.left + absoluteAxisOffset(new AbsoluteAxis(
-                areaWidth,
-                left, right,
-                finalSize.width,
-                resolvedMargin.left, resolvedMargin.right,
-                Float.isNaN(marginOpt.left), Float.isNaN(marginOpt.right),
-                item.staticAlignX,
-                AlignmentHelper.isSafe(item.staticAlignX),
-                item.staticAreaStartX - areaInset.left,
-                item.staticAreaEndX - areaInset.left,
-                rtl,
-                containerOverflow.x.isScrollContainer()
-            ));
-            float y = areaInset.top + absoluteAxisOffset(new AbsoluteAxis(
-                areaHeight,
-                top, bottom,
-                finalSize.height,
-                resolvedMargin.top, resolvedMargin.bottom,
-                Float.isNaN(marginOpt.top), Float.isNaN(marginOpt.bottom),
-                item.staticAlignY,
-                AlignmentHelper.isSafe(item.staticAlignY),
-                staticY, staticY,
-                false,
-                containerOverflow.y.isScrollContainer()
-            ));
-
-            FloatSize scrollbarSize = scrollbarSize(item);
-
-            Layout layout = new Layout(
-                item.order,
-                new FloatPoint(x, y),
-                finalSize,
-                output.contentSize(),
-                output.scrollableOverflow(),
-                scrollbarSize,
-                item.border,
-                item.padding,
-                resolvedMargin
-            );
-
-            tree.setUnroundedLayout(item.nodeId, layout);
-
-            // The child's contribution is expressed in the container's client-area frame.
-            accumulatedOverflow = ScrollableOverflowUtil.union(
-                accumulatedOverflow,
-                ScrollableOverflowUtil.computeContribution(
-                    new FloatPoint(x - areaInset.left, y - areaInset.top),
-                    finalSize,
-                    layout.scrollableOverflow().rect(),
-                    item.border,
-                    item.overflow,
-                    overflowContainer,
-                    FloatRect.zero()
-                )
-            );
-
-            // The legacy content size keeps upstream's pre-#1118 out-of-flow rule: measured from
-            // the positioning area (client area), mirrored from its right edge in RTL.
-            FloatPoint contributionLocation = overflowContainer.reversedX()
-                ? new FloatPoint(
-                    areaWidth - (x - areaInset.left) - finalSize.width,
-                    y - areaInset.top
-                )
-                : new FloatPoint(x - areaInset.left, y - areaInset.top);
-            contentSize = ContentSizeUtil.max(contentSize,
-                ContentSizeUtil.computeContentSizeContribution(
-                    contributionLocation,
-                    finalSize,
-                    output.contentSize() != null ? output.contentSize() : finalSize,
-                    item.overflow
-                ));
-        }
-
-        return new OutOfFlowOverflow(accumulatedOverflow, contentSize);
-    }
-
-    /**
-     * Resolves the auto margin size for one axis of an absolutely positioned box.
-     *
-     * <p>Only the free space left by the box's <em>used</em> (clamped) size matters: when both
-     * margins are auto and the box already fills or overflows the space, they resolve to 0;
-     * otherwise the free space is split evenly (a negative value is possible and allowed when the
-     * box is larger than the containing block). Judging this by the box's declared size got
-     * centring wrong whenever {@code max-width}/{@code max-height} clamped it.
-     * BK-07 / upstream #1096.</p>
-     */
-    private static float calcAutoMarginSize(float marginOpt, float marginOpt1, float freeSpace) {
-        float autoMarginSizeX;
-        {
-            int autoMarginCountX = (Float.isNaN(marginOpt) ? 1 : 0) + (Float.isNaN(marginOpt1) ? 1 : 0);
-            // If both margins are auto and the box fills the free space, set auto margins to 0
-            if (autoMarginCountX == 2 && freeSpace <= 0f) {
-                autoMarginSizeX = 0f;
-            } else if (autoMarginCountX > 0) {
-                // Allow negative margins when child is larger than parent
-                autoMarginSizeX = freeSpace / autoMarginCountX;
-            } else {
-                autoMarginSizeX = 0f;
+                new FloatSize(NaN, NaN),
+                parentSize,
+                new TaffySize<>(AvailableSpace.minContent(), AvailableSpace.maxContent()),
+                SizingMode.INHERENT_SIZE,
+                RequestedAxis.HORIZONTAL,
+                marginsAreCollapsible);
+            if (!Float.isNaN(minContentWidth)) {
+                width = Math.max(
+                    TaffyMath.clamp(Math.max(width, minContentWidth), item.minSize.width, item.maxSize.width),
+                    item.paddingBorderSum.width);
             }
         }
-        return autoMarginSizeX;
+
+        // A block size derived from the inline size through the ratio is not passed down
+        // as a given: the item derives it itself during its final layout, where it can
+        // still be floored by the content height (its block-axis automatic minimum size).
+        // Handing the transferred height down would make it look specified and freeze it
+        // below the content (WPT block-aspect-ratio-009/017/034/035/042).
+        float height = item.heightFromAspectRatio ? NaN : item.size.height;
+        if (Float.isNaN(height)) {
+            height = resolveStretchHeight(
+                item.heightStyle, parentSize.height, marginTop, marginBottom, childrenMarginsAdjoinOwnEdges);
+        }
+        return maybeClamp(new FloatSize(width, height), item.minSize, item.maxSize);
     }
 
     /**
@@ -2773,260 +2115,6 @@ public class BlockComputer {
     }
 
     // === Out-of-flow self-alignment (OF-05 / OF-06, upstream #1206 and #1267) ===
-
-    /** The physical edge a resolved self-alignment selects in the absolutely positioned model. */
-    private enum OofEdge {
-        START, CENTER, END
-    }
-
-    /** An inset-modified containing block (or static-position rectangle) in one axis. */
-    private record OofInterval(float start, float end) {
-    }
-
-    /**
-     * One axis of the absolute positioning model (upstream {@code oof.rs} {@code OofAxis}),
-     * reduced to what the direct-parent port needs.
-     *
-     * <p>All coordinates are physical (left-to-right / top-to-bottom) and relative to the start
-     * of the containing block's inset-resolution area. A {@link Float#NaN} inset or margin is
-     * {@code auto}.</p>
-     *
-     * @param cbSize         the size of the containing block in this axis
-     * @param insetStart     the resolved start inset ({@code NaN} = auto)
-     * @param insetEnd       the resolved end inset ({@code NaN} = auto)
-     * @param size           the box's border-box size in this axis
-     * @param marginStart    the resolved start margin (auto margins already absorbed)
-     * @param marginEnd      the resolved end margin
-     * @param autoStartMargin whether the style margin on the start side was auto
-     * @param autoEndMargin  whether the style margin on the end side was auto
-     * @param alignment      the resolved self alignment of the axis ({@code null} = normal)
-     * @param safe           whether the alignment carries the {@code safe} modifier
-     * @param staticStart    the static-position rectangle start, in the area frame
-     * @param staticEnd      the static-position rectangle end, in the area frame
-     * @param reversed       whether the logical start edge is the physical end edge (RTL inline)
-     * @param scrollAxis     whether the containing block scrolls in this axis
-     */
-    private record AbsoluteAxis(
-        float cbSize,
-        float insetStart,
-        float insetEnd,
-        float size,
-        float marginStart,
-        float marginEnd,
-        boolean autoStartMargin,
-        boolean autoEndMargin,
-        AlignItems alignment,
-        boolean safe,
-        float staticStart,
-        float staticEnd,
-        boolean reversed,
-        boolean scrollAxis
-    ) {
-        boolean hasStartInset() {
-            return !Float.isNaN(insetStart);
-        }
-
-        boolean hasEndInset() {
-            return !Float.isNaN(insetEnd);
-        }
-
-        boolean bothInsets() {
-            return hasStartInset() && hasEndInset();
-        }
-    }
-
-    /**
-     * The static-position anchor of a zero-sized box aligned within an inline static-position
-     * rectangle, mirroring upstream {@code AxisStaticPosition::from_alignment}: {@code stretch},
-     * {@code baseline} and {@code normal} behave as start for static positioning purposes, and
-     * start/end swap physical edges when the logical start edge is the physical end edge.
-     */
-    private static float staticAlignmentEdge(float areaStart, float areaEnd, AlignItems alignment, boolean axisIsRtl) {
-        return switch (alignmentEdge(alignment, axisIsRtl)) {
-            case START -> areaStart;
-            case CENTER -> (areaStart + areaEnd) / 2f;
-            case END -> areaEnd;
-        };
-    }
-
-    /**
-     * The physical edge selected by a self-alignment value. {@code reversed} is true when the
-     * logical start edge of the containing block is the physical end edge (the inline axis of an
-     * RTL containing block). An unset value behaves as start, which is what upstream
-     * {@code OofAlignment::from_style} derives from an absent alignment.
-     */
-    private static OofEdge alignmentEdge(AlignItems alignment, boolean reversed) {
-        AlignItems keyword = AlignmentHelper.keyword(alignment);
-        if (keyword == null) {
-            keyword = AlignItems.START;
-        }
-        return switch (keyword) {
-            case CENTER -> OofEdge.CENTER;
-            case END, FLEX_END -> reversed ? OofEdge.START : OofEdge.END;
-            // start / flex-start / baseline / stretch / normal
-            default -> reversed ? OofEdge.END : OofEdge.START;
-        };
-    }
-
-    /** The physical edge corresponding to the logical start edge of the containing block. */
-    private static OofEdge startEdge(boolean reversed) {
-        return reversed ? OofEdge.END : OofEdge.START;
-    }
-
-    /** Positions a box of {@code size} within {@code area} on the given physical edge. */
-    private static float alignInLine(OofInterval area, float size, OofEdge edge) {
-        return switch (edge) {
-            case START -> area.start();
-            case CENTER -> (area.start() + area.end() - size) / 2f;
-            case END -> area.end() - size;
-        };
-    }
-
-    /**
-     * Whether an auto size in this axis is the stretch-fit size rather than the fit-content size
-     * (upstream {@code OofAxis::is_stretch_sized}): only a box inset-constrained in the axis can
-     * stretch, and only when it asks to ({@code stretch}) or is a non-replaced box whose alignment
-     * is {@code normal}. Table boxes are not distinguished in this port.
-     */
-    private static boolean isStretchSized(AlignItems alignment, float insetStart, float insetEnd, boolean isReplaced) {
-        if (Float.isNaN(insetStart) || Float.isNaN(insetEnd)) {
-            return false;
-        }
-        AlignItems keyword = AlignmentHelper.keyword(alignment);
-        if (keyword == AlignItems.STRETCH) {
-            return true;
-        }
-        return (keyword == null || keyword == AlignItems.NORMAL) && !isReplaced;
-    }
-
-    /** Whether an unset self alignment (or an explicit {@code normal}) behaves as the default. */
-    private static boolean isNormalAlignment(AlignItems alignment) {
-        AlignItems keyword = AlignmentHelper.keyword(alignment);
-        return keyword == null || keyword == AlignItems.NORMAL;
-    }
-
-    /**
-     * Computes the border-box start of one axis of an absolutely positioned box
-     * (<a href="https://www.w3.org/TR/css-position-3/#abspos-alignment">css-position-3 abspos</a>),
-     * including auto-margin absorption and the {@code safe} / default overflow-position rules.
-     *
-     * @param axis the resolved inputs of the axis
-     * @return the offset of the box's border-box start from the start of the inset-resolution area
-     */
-    private static float absoluteAxisOffset(AbsoluteAxis axis) {
-        float marginBox = axis.size() + axis.marginStart() + axis.marginEnd();
-        if (!axis.hasStartInset() && !axis.hasEndInset()) {
-            // Both insets auto: static alignment within the static-position rectangle. The IMCB is
-            // derived from that rectangle and the physical edge the alignment selects
-            // (css-position-3 resolving-insets), and an explicit 'safe' alignment whose margin box
-            // overflows it falls back to the containing block's physical start edge. The default
-            // (auto-safety) modifier deliberately does not fall back here: it keeps static
-            // alignment unchanged. Upstream #1206 (a4dff69e), refined by #1267 (5f6ec1d4).
-            OofEdge keyword = alignmentEdge(axis.alignment(), axis.reversed());
-            OofInterval staticArea = new OofInterval(axis.staticStart(), axis.staticEnd());
-            OofInterval imcb = staticPositionImcb(staticArea, axis.cbSize(), keyword, axis.reversed());
-            if (axis.safe() && marginBox > imcb.end() - imcb.start()) {
-                return alignInLine(imcb, marginBox, startEdge(axis.reversed())) + axis.marginStart();
-            }
-            return alignInLine(staticArea, marginBox, keyword) + axis.marginStart();
-        }
-
-        OofInterval imcb;
-        if (axis.bothInsets()) {
-            float start = axis.insetStart();
-            float end = axis.cbSize() - axis.insetEnd();
-            // Over-constrained insets: the weaker (end) inset is reduced so that the IMCB is
-            // empty rather than negative (css-position-3 resolving-insets).
-            imcb = new OofInterval(start, Math.max(start, end));
-        } else if (axis.hasStartInset()) {
-            imcb = new OofInterval(axis.insetStart(), axis.cbSize());
-        } else {
-            imcb = new OofInterval(0f, axis.cbSize() - axis.insetEnd());
-        }
-
-        if (!axis.bothInsets()) {
-            // A single inset anchors the margin box to the stronger inset's edge.
-            return axis.hasStartInset()
-                   ? imcb.start() + axis.marginStart()
-                   : imcb.end() - axis.size() - axis.marginEnd();
-        }
-        if (axis.autoStartMargin() || axis.autoEndMargin()) {
-            // Auto margins have already absorbed the free space (only with both insets set).
-            return imcb.start() + axis.marginStart();
-        }
-
-        float imcbSize = imcb.end() - imcb.start();
-        OofEdge edge = alignmentEdge(axis.alignment(), axis.reversed());
-        if (axis.safe()) {
-            OofEdge effective = marginBox > imcbSize ? startEdge(axis.reversed()) : edge;
-            return alignInLine(imcb, marginBox, effective) + axis.marginStart();
-        }
-        if (marginBox <= imcbSize || isNormalAlignment(axis.alignment())) {
-            // 'normal' is start-aligned (as specified) even when the box overflows.
-            return alignInLine(imcb, marginBox, edge) + axis.marginStart();
-        }
-        // Default overflow alignment for absolutely positioned boxes: keep the box as close to the
-        // requested alignment as possible without overflowing the overflow-limit rectangle (the
-        // union of the IMCB and the containing block, unbounded on the scrollable side of a scroll
-        // container). https://www.w3.org/TR/css-align-3/#auto-safety-position
-        float limitStart = Math.min(imcb.start(), 0f);
-        float limitEnd = Math.max(imcb.end(), axis.cbSize());
-        if (axis.scrollAxis()) {
-            if (axis.reversed()) {
-                limitStart = Float.NEGATIVE_INFINITY;
-            } else {
-                limitEnd = Float.POSITIVE_INFINITY;
-            }
-        }
-        if (marginBox <= limitEnd - limitStart) {
-            float start = alignInLine(imcb, marginBox, edge);
-            return Math.max(Math.min(start, limitEnd - marginBox), limitStart) + axis.marginStart();
-        }
-        return alignInLine(new OofInterval(limitStart, limitEnd), marginBox, startEdge(axis.reversed()))
-               + axis.marginStart();
-    }
-
-    /**
-     * The inset-modified containing block of an axis whose insets are both {@code auto},
-     * mirroring upstream {@code OofAxis::inset_modified_containing_block} for the static-position
-     * case (css-position-3 <em>resolving insets</em>).
-     *
-     * <p>The static-position rectangle and the physical edge the resolved self-alignment selects
-     * derive the line: a start alignment takes the static rectangle's start and the containing
-     * block's end, an end alignment the containing block's start and the static rectangle's end,
-     * and a center alignment the line centered on the static rectangle's center and bounded by the
-     * nearer containing-block edge. An over-constrained result collapses towards the containing
-     * block's logical end edge, like the generic rule.</p>
-     *
-     * @param staticArea the static-position rectangle in the containing-block frame
-     * @param cbSize     the containing block size in this axis
-     * @param keyword    the physical edge selected by the resolved alignment
-     * @param reversed   whether the logical start edge is the physical end edge (RTL inline axis)
-     * @return the derived IMCB in the containing-block frame
-     */
-    private static OofInterval staticPositionImcb(
-        OofInterval staticArea, float cbSize, OofEdge keyword, boolean reversed) {
-        OofInterval imcb = switch (keyword) {
-            case START -> new OofInterval(staticArea.start(), cbSize);
-            case END -> new OofInterval(0f, staticArea.end());
-            case CENTER -> {
-                float center = (staticArea.start() + staticArea.end()) / 2f;
-                float startDistance = center;
-                float endDistance = cbSize - center;
-                yield Math.abs(startDistance) <= Math.abs(endDistance)
-                      ? new OofInterval(0f, 2f * startDistance)
-                      : new OofInterval(cbSize - 2f * endDistance, cbSize);
-            }
-        };
-        if (imcb.end() < imcb.start()) {
-            // Over-constrained: the weaker inset is the logical end edge (the physical end edge in
-            // LTR, the physical start edge in RTL), which is reduced until the IMCB is empty.
-            return startEdge(reversed) == OofEdge.START
-                   ? new OofInterval(imcb.start(), imcb.start())
-                   : new OofInterval(imcb.end(), imcb.end());
-        }
-        return imcb;
-    }
 
     // Helper methods
 

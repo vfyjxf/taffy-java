@@ -552,8 +552,8 @@ public class FlexBalanceP7Test {
     // ==================================================================
 
     @Test
-    @DisplayName("FL-21: an auto-width balance container cannot break lines (indefinite main size)")
-    void balanceRequiresDefiniteMainSize() {
+    @DisplayName("FL-21: an auto-width balance container breaks lines at its fit-content width")
+    void balanceUsesFitContentMainSize() {
         TaffyTree tree = new TaffyTree();
         NodeId[] children = new NodeId[4];
         for (int index = 0; index < 4; index++) {
@@ -567,10 +567,11 @@ public class FlexBalanceP7Test {
         NodeId root = tree.newWithChildren(outerStyle, inner);
         tree.computeLayout(root, new TaffySize<>(AvailableSpace.definite(100), AvailableSpace.definite(500)));
 
-        // No size limit: the default minimum line count of 1 keeps all items on one line.
-        assertSize(layoutOf(tree, inner), 120, 20, "one balanced line");
+        // The four items are 120px long, so the container takes the available 100px and needs two
+        // lines, which are balanced as 2 + 2.
+        assertSize(layoutOf(tree, inner), 100, 40, "two balanced lines");
         for (int index = 0; index < 4; index++) {
-            assertLocation(layoutOf(tree, children[index]), index * 30f, 0, "item " + index);
+            assertLocation(layoutOf(tree, children[index]), index % 2 * 30f, index / 2 * 20f, "item " + index);
         }
     }
 

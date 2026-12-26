@@ -155,25 +155,23 @@ public record ScrollableOverflow(FloatRect rect, boolean reversedX, boolean reve
     }
 
     /**
-     * Rounds every edge to the nearest whole pixel, with ties rounding away from zero (matching
-     * Rust's {@code f32::round}), while preserving the sign of {@code -0.0}.
+     * Rounds every edge to the nearest whole pixel, with ties rounding up, while preserving the sign
+     * of {@code -0.0}.
      *
      * @return a new overflow with rounded edges and the same reversed-origin flags
      */
     public ScrollableOverflow round() {
         return new ScrollableOverflow(
-            new FloatRect(round(rect.left), round(rect.right), round(rect.top), round(rect.bottom)),
+            new FloatRect(roundEdge(rect.left), roundEdge(rect.right), roundEdge(rect.top), roundEdge(rect.bottom)),
             reversedX,
             reversedY
         );
     }
 
-    private static float round(float value) {
-        // Return signed zero unchanged so that -0.0 survives rounding (upstream #1372 does the same).
-        if (value == 0.0f) {
-            return value;
-        }
-        return value >= 0.0f ? (float) Math.floor(value + 0.5) : (float) Math.ceil(value - 0.5);
+    /** Rounds an edge like {@link TaffyTree} rounds a box, keeping the sign of an edge that rounds to zero. */
+    static float roundEdge(float value) {
+        float rounded = (float) Math.floor(value + 0.5);
+        return rounded == 0.0f ? Math.copySign(0.0f, value) : rounded;
     }
 
     /**

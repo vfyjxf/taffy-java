@@ -197,8 +197,8 @@ public class RoundLayoutFastPathTest {
         Layout rootFirst = tree.getLayout(root);
         Layout childFirst = tree.getLayout(child);
         assertEquals(100f, rootFirst.size().width, 0f, "root width");
-        assertEquals(1f, childFirst.location().x, 0f, "round(0.5) ties away from zero");
-        assertEquals(1f, childFirst.location().y, 0f, "round(0.5) ties away from zero");
+        assertEquals(1f, childFirst.location().x, 0f, "round(0.5) ties up");
+        assertEquals(1f, childFirst.location().y, 0f, "round(0.5) ties up");
         assertEquals(2f, childFirst.size().width, 0f, "width = round(3.0) - round(0.5)");
         assertEquals(2f, childFirst.size().height, 0f, "height = round(3.0) - round(0.5)");
 
@@ -231,7 +231,7 @@ public class RoundLayoutFastPathTest {
         Layout rounded = tree.getLayout(root);
         assertEquals(3, rounded.order(), "order is carried through");
         assertEquals(0f, rounded.location().x, 0f, "NaN location becomes 0");
-        assertEquals(2f, rounded.location().y, 0f, "round(1.5) ties away from zero");
+        assertEquals(2f, rounded.location().y, 0f, "round(1.5) ties up");
         assertEquals(11f, rounded.size().width, 0f, "width = round(10.5)");
         assertEquals(2f, rounded.size().height, 0f, "height = round(3.75) - round(1.5)");
         assertEquals(0f, rounded.contentSize().width, 0f, "NaN content width becomes 0");
@@ -242,19 +242,19 @@ public class RoundLayoutFastPathTest {
         FloatRect overflow = rounded.scrollableOverflow().rect();
         assertEquals(2f, overflow.left, 0f, "overflow left");
         assertEquals(3f, overflow.right, 0f, "overflow right");
-        assertEquals(-2f, overflow.top, 0f, "overflow top");
-        assertEquals(-3f, overflow.bottom, 0f, "overflow bottom");
+        assertEquals(-1f, overflow.top, 0f, "overflow top");
+        assertEquals(-2f, overflow.bottom, 0f, "overflow bottom");
         assertTrue(rounded.scrollableOverflow().reversedX(), "reversedX flag kept");
         assertFalse(rounded.scrollableOverflow().reversedY(), "reversedY flag kept");
 
         assertEquals(0f, rounded.border().left, 0f, "NaN border edge becomes 0");
         assertEquals(2f, rounded.border().right, 0f, "border right");
         assertEquals(3f, rounded.border().top, 0f, "border top");
-        assertEquals(-2f, rounded.border().bottom, 0f, "border bottom");
+        assertEquals(-1f, rounded.border().bottom, 0f, "border bottom");
         assertEquals(1f, rounded.padding().left, 0f, "padding left");
-        assertEquals(-1f, rounded.padding().right, 0f, "padding right");
+        assertEquals(0f, rounded.padding().right, 0f, "padding right");
         assertEquals(3f, rounded.padding().top, 0f, "padding top");
-        assertEquals(-3f, rounded.padding().bottom, 0f, "padding bottom");
+        assertEquals(-2f, rounded.padding().bottom, 0f, "padding bottom");
 
         // The rounded output of the transformed components is now stored, so the next pass keeps it
         // and lands on exactly the same values.

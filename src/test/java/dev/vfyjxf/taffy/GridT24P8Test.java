@@ -379,7 +379,11 @@ public class GridT24P8Test {
         assertSize(layout, 160f, 60f, "10% margin item");
         assertLocation(layout, 20f, 20f, "10% margin item");
         measured.assertAllDefinite(true, 160f, "percentage inline margins");
-        measured.assertAllDefinite(false, 60f, "percentage block margins");
+        // The width of the grid area is unknown while the columns are sized, so percentage margins
+        // are zero in that measurement.
+        List<Float> heights = measured.definiteValues(false);
+        assertEquals(100f, heights.get(0), EPS, "percentage block margins while sizing the columns");
+        assertEquals(60f, heights.get(heights.size() - 1), EPS, "percentage block margins");
     }
 
     /**

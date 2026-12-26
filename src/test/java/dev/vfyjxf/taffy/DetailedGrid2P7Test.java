@@ -531,10 +531,7 @@ class DetailedGrid2P7Test {
     }
 
     @Test
-    void emptyAxisSerializesAsNoneWhileCollapsedOrMaterialisedAxesSerializeTheirTracks() {
-        // A true zero-track axis is not produced by this port's layout (the size estimate
-        // materialises one implicit track), but the detailed value object accepts and serializes
-        // it exactly like upstream: "none".
+    void emptyAxisSerializesAsNoneWhileCollapsedAxesSerializeTheirTracks() {
         DetailedGridInfo.Tracks empty = new DetailedGridInfo.Tracks(
             0, 0, 0, List.of(), 12f, Map.of());
         assertEquals("none", empty.toTrackListString());
@@ -547,8 +544,7 @@ class DetailedGrid2P7Test {
             0, 4, 0, collapsed, 7f, Map.of());
         assertEquals("0px 0px 0px 0px", collapsedAxis.toTrackListString());
 
-        // The grid path's plain empty axis materialises one implicit track (the residual noted by
-        // the first slice): 0px column, 50px row, never "none".
+        // A grid without items and templates has no tracks at all.
         TaffyTree tree = new TaffyTree();
         TaffyStyle style = sizedGrid(100f, 50f);
         TaffyStyle hiddenStyle = leaf();
@@ -556,8 +552,8 @@ class DetailedGrid2P7Test {
         NodeId root = tree.newWithChildren(style, List.of(tree.newLeaf(hiddenStyle)));
         tree.computeLayout(root, TaffySize.maxContent());
         DetailedGridInfo info = infoOf(tree, root);
-        assertEquals("0px", info.gridTemplateColumns());
-        assertEquals("50px", info.gridTemplateRows());
+        assertEquals("none", info.gridTemplateColumns());
+        assertEquals("none", info.gridTemplateRows());
     }
 
     @Test
@@ -580,13 +576,12 @@ class DetailedGrid2P7Test {
     }
 
     // ------------------------------------------------------------------
-    // Empty-axis residual and first-slice compatibility
+    // Empty axes and first-slice compatibility
     // ------------------------------------------------------------------
 
     @Test
     void emptyAxisStatesRemainDistinguishable() {
-        // 1. The port's plain empty axis materialises one implicit track (maxSpan = 1 floor):
-        //    it is not a single-line axis, and it is not a true zero-track axis.
+        // 1. A grid without items and templates has no tracks, only a single line in each axis.
         TaffyTree tree = new TaffyTree();
         TaffyStyle plainStyle = sizedGrid(100f, 50f);
         TaffyStyle hiddenStyle = leaf();
@@ -595,16 +590,14 @@ class DetailedGrid2P7Test {
         tree.computeLayout(plainRoot, TaffySize.maxContent());
         DetailedGridInfo plain = infoOf(tree, plainRoot);
 
-        assertFalse(plain.columns().isEmpty(), "materialised empty axis is not zero-track");
-        assertEquals(1, plain.columns().trackCount());
-        assertFalse(plain.columns().hasSingleLine());
-        assertNull(plain.columns().emptyAxisLine());
-        assertEquals(0f, plain.columns().track(0).size(), EPSILON);
-        assertEquals(1, plain.rows().trackCount());
-        assertEquals(50f, plain.rows().track(0).size(), EPSILON);
-        assertFalse(plain.rows().hasSingleLine());
-        assertEquals("0px", plain.gridTemplateColumns(), "materialised axis is not serialized as none");
-        assertEquals("50px", plain.gridTemplateRows());
+        assertTrue(plain.columns().isEmpty());
+        assertTrue(plain.columns().hasSingleLine());
+        assertEquals(0f, plain.columns().emptyAxisLine(), EPSILON);
+        assertTrue(plain.rows().isEmpty());
+        assertTrue(plain.rows().hasSingleLine());
+        assertEquals(0f, plain.rows().emptyAxisLine(), EPSILON);
+        assertEquals("none", plain.gridTemplateColumns());
+        assertEquals("none", plain.gridTemplateRows());
 
         // 2. An axis collapsed entirely by auto-fit keeps its expanded tracks, has a single
         //    content-aligned line, and serializes its (zero-sized) tracks rather than "none".

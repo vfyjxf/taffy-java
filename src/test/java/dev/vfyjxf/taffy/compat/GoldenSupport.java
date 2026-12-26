@@ -88,7 +88,8 @@ final class GoldenSupport {
 
         String expectedJson;
         try {
-            expectedJson = Files.readString(goldenFile, StandardCharsets.UTF_8);
+            // A checkout with autocrlf has CRLF line endings.
+            expectedJson = Files.readString(goldenFile, StandardCharsets.UTF_8).replace("\r\n", "\n");
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to read golden file " + goldenFile, e);
         }

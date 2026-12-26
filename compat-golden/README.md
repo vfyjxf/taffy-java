@@ -33,7 +33,7 @@ fix produces a small, reviewable diff instead of silent behavior drift.
 | `flex_wrap_reverse_align_self.json` | Flex row, `wrap-reverse`, 100x100, `align-items:start`, five 40x20 children covering inherited/start/end/flex-start/flex-end `align-self` | PA-02: `AlignSelf.fromAlignItems` collapses START/END into FLEX_START/FLEX_END, so wrap-reverse positions are wrong. |
 | `rtl_root_direction.json` | RTL root 200x100 with `margin-right:5` in a 300x150 viewport, two RTL flex children | PA-03: root location stays (0,0) instead of the RTL right edge (expected 95 = 300 - 200 - 5). |
 | `style_copy_flex_shorthand.json` | Flex row, fixed 20px child plus a child whose style is `setFlex(2).copy()` | PA-04: `TaffyStyle.copy()` drops the `flex` shorthand, so the copied child currently has width 0 instead of growing to 80. |
-| `abspos_content_sized_percentage_height.json` | Absolutely positioned block, width 100 / height auto, containing a 100x100 child and a `height:50%` child | PA-05: no definite-final-size second pass, so the percentage child currently gets height 0 instead of 50. |
+| `abspos_content_sized_percentage_height.json` | Absolutely positioned block, width 100 / height auto, containing a 100x100 child and a `height:50%` child | PA-05: the percentage child gets height 0. This turned out to be the correct value (upstream #1439). |
 | `block_display_none_descendants.json` | Block root; a subtree (plain child + abspos descendant) is laid out visible, switched to `display:none`, then laid out again | PA-06: the hidden-children loop is dead code, so the subtree keeps stale layouts (120x80 at y=30, etc.) instead of being cleared. |
 
 The two-pass setup in the last case is intentional: hiding the subtree from the

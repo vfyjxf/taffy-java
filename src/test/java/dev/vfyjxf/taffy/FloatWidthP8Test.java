@@ -57,6 +57,13 @@ public class FloatWidthP8Test {
         return style;
     }
 
+    /** A box that establishes its own formatting context, so it avoids floats as a whole. */
+    private static TaffyStyle avoiding(float width, float height) {
+        TaffyStyle style = sized(width, height);
+        style.display = TaffyDisplay.FLOW_ROOT;
+        return style;
+    }
+
     private static TaffyStyle floated(TaffyFloat direction, float width, float height) {
         TaffyStyle style = sized(width, height);
         style.float_ = direction;
@@ -96,7 +103,7 @@ public class FloatWidthP8Test {
         TaffyTree tree = new TaffyTree();
 
         NodeId rightFloat = tree.newLeaf(floated(TaffyFloat.RIGHT, 50f, 20f));
-        NodeId beside = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId beside = tree.newLeaf(avoiding(Float.NaN, 10f));
         NodeId inner = tree.newWithChildren(sized(100f, Float.NaN), rightFloat, beside);
 
         TaffyStyle rootStyle = flowRoot();
@@ -126,7 +133,7 @@ public class FloatWidthP8Test {
         TaffyTree tree = new TaffyTree();
 
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.LEFT, 20f, 20f));
-        NodeId child = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 10f));
         NodeId inner = tree.newWithChildren(offsetBlock(50f, 100f), child);
 
         TaffyStyle rootStyle = flowRoot();
@@ -153,7 +160,7 @@ public class FloatWidthP8Test {
         TaffyTree tree = new TaffyTree();
 
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.RIGHT, 20f, 20f));
-        NodeId child = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 10f));
         NodeId inner = tree.newWithChildren(offsetBlock(50f, 100f), child);
 
         TaffyStyle rootStyle = flowRoot();
@@ -182,7 +189,7 @@ public class FloatWidthP8Test {
         TaffyTree tree = new TaffyTree();
 
         NodeId rightFloat = tree.newLeaf(floated(TaffyFloat.RIGHT, 50f, 20f));
-        NodeId beside = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId beside = tree.newLeaf(avoiding(Float.NaN, 10f));
         TaffyStyle innerStyle = flowRoot();
         innerStyle.size = new TaffySize<>(TaffyDimension.length(100f), TaffyDimension.AUTO);
         NodeId inner = tree.newWithChildren(innerStyle, rightFloat, beside);
@@ -266,7 +273,7 @@ public class FloatWidthP8Test {
         TaffyTree tree = new TaffyTree();
 
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.LEFT, 50f, 20f));
-        NodeId child = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 10f));
 
         TaffyStyle rootStyle = flowRoot();
         rootStyle.size = new TaffySize<>(TaffyDimension.length(200f), TaffyDimension.AUTO);
@@ -287,7 +294,7 @@ public class FloatWidthP8Test {
         TaffyTree tree = new TaffyTree();
 
         NodeId floatNode = tree.newLeaf(floated(TaffyFloat.LEFT, 20f, 20f));
-        NodeId child = tree.newLeaf(sized(Float.NaN, 10f));
+        NodeId child = tree.newLeaf(avoiding(Float.NaN, 10f));
 
         TaffyStyle rootStyle = flowRoot();
         rootStyle.size = new TaffySize<>(TaffyDimension.length(200f), TaffyDimension.AUTO);

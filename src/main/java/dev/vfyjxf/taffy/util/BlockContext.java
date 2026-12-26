@@ -8,19 +8,12 @@ import java.util.Objects;
 /**
  * The per-block view of a {@link FloatContext} inside a block formatting context (BFC).
  *
- * <p>This is the Java skeleton of upstream taffy's {@code BlockContext} from
+ * <p>This is the Java port of upstream taffy's {@code BlockContext} from
  * {@code src/compute/block.rs} (CSS floats, upstream #866 / {@code 25759da}). A context holds
  * the shared BFC {@link FloatContext}, the block's y-offset from the BFC root, its border-box
  * x-insets and its content-box x-insets. Every query accepts block-local coordinates, adds
  * {@link #yOffset()} / the x-insets to reach BFC-root coordinates, and subtracts them again
  * from values returned to the caller.</p>
- *
- * <p><b>1.2 scope.</b> This class is the additive type/query foundation for the FT-01 batch.
- * It implements the {@code place_floated_box} and {@code find_bfc_slot} wrappers, but
- * {@code BlockComputer} does not create or use a {@code BlockContext} yet. The block
- * integration (including consuming {@link #floatedContentHeightContribution()} and the BFC
- * root's bottom padding/border from upstream #1384) lands in the following FT batches; the
- * query surface here is expected to stay source-compatible.</p>
  *
  * <p><b>Region coordinates.</b> {@link FloatContext} stores BFC regions in BFC-root
  * coordinates. {@link #addRegion(float, float, float, float)} takes block-local coordinates and
@@ -38,11 +31,12 @@ public final class BlockContext {
     private float contentBoxRightInset;
     private final boolean bfcRoot;
     /**
-     * Whether this context was created for a box that is laid out as a float. A float always
-     * establishes its own block formatting context, so its own floats are contained by its
-     * height rather than escaping into the parent BFC.
+     * Whether a float on each side (left, right) adjoins the margins that are currently collapsing, so that margins
+     * that still join them move the float. Such a float forces clearance on a box that clears it.
      */
-    private final boolean floatBfcRoot;
+    private final boolean[] adjoiningFloats = new boolean[2];
+    /** {@link #adjoiningFloats} as they were at the first in-flow content of this block, null before that. */
+    private boolean[] topAdjoiningFloats;
     /**
      * The height that floats in this block's subtree consume, relative to the block's
      * border-top. {@link Float#NEGATIVE_INFINITY} means "no floats placed yet".
@@ -54,8 +48,7 @@ public final class BlockContext {
         float yOffset,
         float leftInset,
         float rightInset,
-        boolean bfcRoot,
-        boolean floatBfcRoot
+        boolean bfcRoot
     ) {
         this.floatContext = floatContext;
         this.yOffset = yOffset;
@@ -64,7 +57,6 @@ public final class BlockContext {
         this.contentBoxLeftInset = leftInset;
         this.contentBoxRightInset = rightInset;
         this.bfcRoot = bfcRoot;
-        this.floatBfcRoot = floatBfcRoot;
     }
 
     /**
@@ -74,7 +66,7 @@ public final class BlockContext {
      */
     public static BlockContext root(FloatContext floatContext) {
         return new BlockContext(Objects.requireNonNull(floatContext, "floatContext"),
-                                0.0f, 0.0f, 0.0f, true, false);
+                                0.0f, 0.0f, 0.0f, true);
     }
 
     /**
@@ -82,32 +74,6 @@ public final class BlockContext {
      */
     public static BlockContext root() {
         return root(new FloatContext());
-    }
-
-    /**
-     * Creates the root context for a box that is being laid out as a float.
-     *
-     * <p>A float always establishes its own block formatting context. The flag is consumed by
-     * {@code BlockComputer} on the immediate child layout and is not inherited by sub-contexts,
-     * so only the float's own height contains its floats.</p>
-     */
-    public static BlockContext rootAsFloat(FloatContext floatContext) {
-        return new BlockContext(Objects.requireNonNull(floatContext, "floatContext"),
-                                0.0f, 0.0f, 0.0f, true, true);
-    }
-
-    /**
-     * Creates the root context for a float with a fresh {@link FloatContext}.
-     */
-    public static BlockContext rootAsFloat() {
-        return rootAsFloat(new FloatContext());
-    }
-
-    /**
-     * Returns whether this context was created for a box laid out as a float.
-     */
-    public boolean isFloatBfcRoot() {
-        return floatBfcRoot;
     }
 
     /**
@@ -123,14 +89,15 @@ public final class BlockContext {
      * @param rightInset        the child's right border-box inset relative to this block
      */
     public BlockContext subContext(float additionalYOffset, float leftInset, float rightInset) {
-        return new BlockContext(
+        BlockContext context = new BlockContext(
             floatContext,
             yOffset + additionalYOffset,
             this.leftInset + leftInset,
             this.rightInset + rightInset,
-            false,
             false
         );
+        context.addAdjoiningFloats(adjoiningFloats);
+        return context;
     }
 
     /**
@@ -292,11 +259,6 @@ public final class BlockContext {
      * Positions a floated box using this block's content-box insets and translates the result
      * back to block-local coordinates.
      *
-     * <p>This is the {@code BlockContext::place_floated_box} wrapper from upstream #866. The
-     * fallback for boxes that adjoin an unresolved margin-collapse strut (#1046) is a block
-     * layout concern and is not part of this batch; it will be added with the BlockComputer
-     * integration.</p>
-     *
      * @param width     the border-box width of the float
      * @param height    the border-box height of the float
      * @param minY      the minimum y position, relative to this block
@@ -329,6 +291,41 @@ public final class BlockContext {
             placement.y() - yOffset,
             placement.placed()
         );
+    }
+
+    /** Records that a float on this side adjoins the margins that are currently collapsing. */
+    public void addAdjoiningFloat(FloatContext.Direction direction) {
+        adjoiningFloats[direction.slot()] = true;
+    }
+
+    /**
+     * Records the floats of a laid out child that adjoin its top margin, which is still collapsing with the margins of
+     * this block.
+     */
+    public void addAdjoiningFloatsOf(BlockContext child) {
+        addAdjoiningFloats(child.topAdjoiningFloats != null ? child.topAdjoiningFloats : child.adjoiningFloats);
+    }
+
+    private void addAdjoiningFloats(boolean[] floats) {
+        adjoiningFloats[0] |= floats[0];
+        adjoiningFloats[1] |= floats[1];
+    }
+
+    /** Returns whether a float that {@code clear} clears adjoins the margins that are currently collapsing. */
+    public boolean hasAdjoiningFloat(Clear clear) {
+        return clear.clearsLeft() && adjoiningFloats[0] || clear.clearsRight() && adjoiningFloats[1];
+    }
+
+    /**
+     * Records that in-flow content fixed the position of the margins that were collapsing, so that the floats before
+     * it no longer adjoin the margins that follow.
+     */
+    public void commitMargins() {
+        if (topAdjoiningFloats == null) {
+            topAdjoiningFloats = adjoiningFloats.clone();
+        }
+        adjoiningFloats[0] = false;
+        adjoiningFloats[1] = false;
     }
 
     /**

@@ -81,7 +81,7 @@
     },
     {
       "path": "root/children[1]",
-      "order": 0,
+      "order": 1,
       "location": {
         "x": 50.0000,
         "y": 0.0000
@@ -117,7 +117,7 @@
     },
     {
       "path": "root/children[2]",
-      "order": 0,
+      "order": 2,
       "location": {
         "x": 10.0000,
         "y": 10.0000

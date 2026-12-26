@@ -2,7 +2,7 @@
 
 > Basis: Q0=A (bug fixes may change layout numbers). Golden baseline: `e5e767f` (frozen at 49b7ef0). This table is generated from the actual diffs of the six golden scenarios.
 > Rule: every change needs old/new/reason/issue/since/removeBy; stale or expired entries fail as well.
-> Note: PA-05 (abspos percentage height) is not merged yet; row 13 is added when it lands.
+> Note: `abspos_content_sized_percentage_height` has no entry. PA-05 first made its `height: 50%` child 50px tall; upstream #1439 later made percentages against a content-sized height behave as `auto`, which is the baseline value again.
 
 | # | Scenario | Path | Field | Old | New | Fix | Reason | Since | RemoveBy |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -18,5 +18,4 @@
 | 10 | style_copy_flex_shorthand | nodes/2 | size.width | 0 | 80 | PA-04 | The copied flex:2 child grows to 80 | 1.2.0 | never |
 | 11 | block_display_none_descendants | nodes/2,3,4 | location / size / contentSize (except order) | old visible values (120x80@30, 60x25, 60x20, 30x15@10,10) | 0 | PA-06 | display:none descendants were never laid out and kept stale values; performChildLayout zeroes them and stores the cache | 1.2.0 | never |
 | 12 | block_display_none_descendants | nodes/4 | order | 1 | 0 | PA-06 / P27 | Hidden subtree descendants report order 0; the direct `display:none` child keeps the index its parent assigned (P27 restores the baseline value for nodes/2) | 1.2.0 | never |
-| 13 | abspos_content_sized_percentage_height | nodes/3 | size.height | 0 | 50 | PA-05 | A content-sized abspos container now runs a definite-size second pass, so height:50% resolves against the final 100px height | 1.2.0 | never |
-| 14 | abspos_content_sized_percentage_height | nodes/0,1,1 | contentSize.height / scrollHeight | 100 / 0 | 150 / 50 | PA-05 | The percentage child now contributes 50px to the container and root content extent | 1.2.0 | never |
+| 13 | grid_named_lines_absolute_position | nodes/2,3 | order | 0 | 1, 2 | OF-07 | Absolutely positioned children keep their document order, like in-flow children | 1.2.0 | never |

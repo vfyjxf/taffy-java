@@ -19,13 +19,8 @@ import java.util.Objects;
  * and the running intrinsic-width accounting ({@link #sideSum(Direction) side sums} and
  * {@link #widest()}). {@link #placeFloatedBox(float, float, float, float, float, Direction, Clear)}
  * implements the CSS 2.2 float placement rules, while
- * {@link #clearedThreshold(Clear)} and {@link #contentSlot(float, float, float, Clear)} expose
- * the clear/content-slot queries that block layout will consume later.</p>
- *
- * <p><b>1.2 scope.</b> The placement algorithm and value types are additive foundations for
- * the FT-01 batch. {@code BlockComputer} does not reference them yet: block integration,
- * floated content height contribution and the block formatting-context root behaviour land in
- * the following FT batches. The public API here is expected to stay source-compatible.</p>
+ * {@link #clearedThreshold(Clear)} and {@link #contentSlot(float, float, float, Clear)} answer
+ * the clear/content-slot queries of block layout.</p>
  *
  * <p><b>Coordinates.</b> A {@code FloatContext} stores positions in BFC-root coordinates.
  * {@link BlockContext} adds the per-block y-offset and x-inset translation on top.</p>
@@ -46,6 +41,12 @@ public final class FloatContext {
      * segment. Upstream represents this as {@code None}.
      */
     public static final int NO_REGION = -1;
+
+    /**
+     * The inset of a side without floats. A float in a containing block that reaches outside the BFC can have an
+     * inset of zero or less, so zero cannot stand for "no float".
+     */
+    private static final float NO_FLOAT = Float.NEGATIVE_INFINITY;
 
     /**
      * The side on which a floated box is placed.
@@ -218,9 +219,11 @@ public final class FloatContext {
     private final int[][] lastPlacedFloats = new int[2][2];
     /**
      * The topmost y position allowed for a new float (CSS2 float rule 5), including the tops of
-     * zero-sized floats that occupy no segment. {@code null} before the first placement.
+     * zero-sized floats that occupy no segment.
      */
-    private Float floatCeiling;
+    private float floatCeiling = Float.NEGATIVE_INFINITY;
+    /** The bottom of the lowest float on each side, NaN without a float on that side. */
+    private final float[] clearBottoms = {Float.NaN, Float.NaN};
 
     /**
      * Creates an empty float context with a zero width.
@@ -254,7 +257,7 @@ public final class FloatContext {
      * Returns whether any recorded float extends to or below {@code minY}.
      */
     public boolean hasActiveFloats(float minY) {
-        return hasFloats && maxFloatBottom() > minY;
+        return hasFloats && lowestFloatBottom() > minY;
     }
 
     /**
@@ -300,8 +303,7 @@ public final class FloatContext {
         }
         sideSums[direction.slot()] += floatedBox.width();
         widest = Math.max(widest, floatedBox.width());
-        (direction == Direction.LEFT ? leftFloats : rightFloats).add(floatedBox);
-        hasFloats = true;
+        addFloat(floatedBox, direction);
         return floatedBox;
     }
 
@@ -382,13 +384,10 @@ public final class FloatContext {
             throw new IllegalArgumentException("height must be finite and non-negative: " + height);
         }
 
-        hasFloats = true;
         PlacedFloatedBox placed = placeFloatedBoxInner(
             width, height, minY, containingBlockLeftInset, containingBlockRightInset, direction, clear);
-
-        int slot = direction.slot();
-        (direction == Direction.LEFT ? leftFloats : rightFloats).add(placed);
-        floatCeiling = floatCeiling == null ? placed.y() : Math.max(floatCeiling, placed.y());
+        addFloat(placed, direction);
+        floatCeiling = Math.max(floatCeiling, placed.y());
         float x = direction == Direction.LEFT
                   ? placed.xInset()
                   : availableWidth - placed.xInset() - width;
@@ -401,8 +400,7 @@ public final class FloatContext {
      *
      * <p>This is a manual seeding hook for the query API. Float placement creates and updates
      * its own segments; do not mix manual regions with {@link #placeFloatedBox} on the same
-     * context. Manually added regions infer the "has a float on this side" flags from whether
-     * the corresponding inset is greater than zero.</p>
+     * context. A side with a zero inset has no float.</p>
      *
      * @throws IllegalArgumentException if {@code region.startY()} is above the previous
      *                                  region's {@code endY()}
@@ -420,10 +418,8 @@ public final class FloatContext {
         segments.add(new Segment(
             region.startY(),
             region.endY(),
-            region.leftInset(),
-            region.rightInset(),
-            region.leftInset() > 0.0f,
-            region.rightInset() > 0.0f
+            region.leftInset() > 0.0f ? region.leftInset() : NO_FLOAT,
+            region.rightInset() > 0.0f ? region.rightInset() : NO_FLOAT
         ));
     }
 
@@ -472,12 +468,8 @@ public final class FloatContext {
      */
     public Float clearedThreshold(Clear clear) {
         Objects.requireNonNull(clear, "clear");
-        return switch (clear) {
-            case NONE -> null;
-            case LEFT -> maxFloatBottom(leftFloats);
-            case RIGHT -> maxFloatBottom(rightFloats);
-            case BOTH -> maxNullable(maxFloatBottom(leftFloats), maxFloatBottom(rightFloats));
-        };
+        float bottom = clearedBottom(clear);
+        return Float.isNaN(bottom) ? null : bottom;
     }
 
     /**
@@ -537,20 +529,11 @@ public final class FloatContext {
                 availableWidth - leftInset - rightInset, Float.POSITIVE_INFINITY);
         }
 
-        float startY = minY;
-        Float clearThreshold = clearedThreshold(clear);
-        if (clearThreshold != null) {
-            startY = Math.max(startY, clearThreshold);
-        }
-
-        int atLeast = afterSegment == NO_REGION ? 0 : afterSegment + 1;
-        int cleared = clearedSegment(clear);
-        int hwm = Math.max(atLeast, cleared == NO_REGION ? 0 : cleared + 1);
-
-        int index = firstSegmentEndingAfter(hwm, startY);
+        float startY = TaffyMath.maybeMax(minY, clearedBottom(clear));
+        int index = firstSegmentEndingAfter(Math.max(afterSegment + 1, clearedSegment(clear)), startY);
         if (index >= segments.size()) {
             return new ContentSlot(
-                NO_REGION, leftInset, startY,
+                NO_REGION, leftInset, Math.max(startY, segmentsEnd()),
                 availableWidth - leftInset - rightInset, Float.POSITIVE_INFINITY);
         }
 
@@ -644,24 +627,11 @@ public final class FloatContext {
             return noFloatSlot;
         }
 
-        // Clearance clears past the bottom of floats on the relevant side, including zero-sized
-        // floats which occupy no segment.
-        float effectiveMinY = minY;
-        Float clearThreshold = clearedThreshold(clear);
-        if (clearThreshold != null) {
-            effectiveMinY = Math.max(effectiveMinY, clearThreshold);
-        }
-
-        int atLeast = afterSegment == NO_REGION ? 0 : afterSegment + 1;
-        int cleared = clearedSegment(clear);
-        int hwm = Math.max(atLeast, cleared == NO_REGION ? 0 : cleared + 1);
-
-        int startIndex = firstSegmentEndingAfter(hwm, effectiveMinY);
+        float effectiveMinY = TaffyMath.maybeMax(minY, clearedBottom(clear));
+        int startIndex = firstSegmentEndingAfter(Math.max(afterSegment + 1, clearedSegment(clear)), effectiveMinY);
         if (startIndex >= segments.size()) {
             // Below all floats.
-            float y = segments.isEmpty()
-                      ? effectiveMinY
-                      : Math.max(segments.get(segments.size() - 1).endY, effectiveMinY);
+            float y = Math.max(segmentsEnd(), effectiveMinY);
             return new BfcSlot(
                 NO_REGION, marginLeftInset, y,
                 noFloatWidth, noFloatWidth, Float.POSITIVE_INFINITY);
@@ -686,53 +656,50 @@ public final class FloatContext {
             }
         }
 
-        Direction lead = direction == TaffyDirection.RTL ? Direction.RIGHT : Direction.LEFT;
-        Direction trail = lead.opposite();
-        boolean hasLeadFloat = lead == Direction.LEFT ? combined.floatLeft : combined.floatRight;
-        boolean hasTrailFloat = trail == Direction.LEFT ? combined.floatLeft : combined.floatRight;
-        float leadInset = lead == Direction.LEFT ? combined.leftInset : combined.rightInset;
-        float trailInset = trail == Direction.LEFT ? combined.leftInset : combined.rightInset;
-        float cbTrail = trail == Direction.LEFT ? containingBlockLeftInset : containingBlockRightInset;
-        // A nested block inside the BFC can be narrower than the BFC itself, so its content-box
-        // edges - not the BFC edges - are the box's containing block. The margins are therefore
-        // added to the containing-block insets before the float rules are applied (upstream's
-        // margin_insets = containing_block_insets + margins): the leading edge is where the box
-        // would go with no float, and the box can never fit outside its containing block on that
-        // side. On the trailing side a float absorbs the margin, while without one the margin
-        // applies as usual to the stretch width but a positive margin may overflow the
-        // containing-block edge and so does not narrow the fit width.
-        float marginLeadInset = lead == Direction.LEFT ? marginLeftInset : marginRightInset;
-        float marginTrailInset = trail == Direction.LEFT ? marginLeftInset : marginRightInset;
+        boolean isRtl = direction == TaffyDirection.RTL;
+        float leadFloat = isRtl ? combined.rightInset : combined.leftInset;
+        float trailFloat = isRtl ? combined.leftInset : combined.rightInset;
+        float leadEdge = isRtl ? containingBlockRightInset : containingBlockLeftInset;
+        float trailEdge = isRtl ? containingBlockLeftInset : containingBlockRightInset;
+        float leadMarginEdge = isRtl ? marginRightInset : marginLeftInset;
+        float trailMarginEdge = isRtl ? marginLeftInset : marginRightInset;
 
-        float fitLead = hasLeadFloat ? Math.max(leadInset, marginLeadInset) : marginLeadInset;
-        float fitTrail = hasTrailFloat ? Math.max(trailInset, cbTrail) : Math.min(marginTrailInset, cbTrail);
-        float stretchLead = fitLead;
-        float stretchTrail = hasTrailFloat ? Math.max(trailInset, marginTrailInset) : marginTrailInset;
-
-        float fitLeft = lead == Direction.LEFT ? fitLead : fitTrail;
-        float fitRight = lead == Direction.LEFT ? fitTrail : fitLead;
-        float stretchLeft = lead == Direction.LEFT ? stretchLead : stretchTrail;
-        float stretchRight = lead == Direction.LEFT ? stretchTrail : stretchLead;
+        float lead;
+        float fitTrail;
+        float stretchTrail;
+        if (leadFloat != NO_FLOAT) {
+            lead = Math.max(leadFloat, leadMarginEdge);
+        } else {
+            // A negative margin does not widen the space beside a float on the other side.
+            lead = trailFloat != NO_FLOAT ? Math.max(leadMarginEdge, leadEdge) : leadMarginEdge;
+        }
+        if (trailFloat != NO_FLOAT) {
+            fitTrail = Math.max(trailFloat, trailEdge);
+            stretchTrail = Math.max(trailFloat, trailMarginEdge);
+        } else if (leadFloat != NO_FLOAT) {
+            fitTrail = trailEdge;
+            stretchTrail = Math.max(trailMarginEdge, trailEdge);
+        } else {
+            // A positive trailing margin may overflow the containing block, so it does not affect the fit.
+            fitTrail = Math.min(trailMarginEdge, trailEdge);
+            stretchTrail = trailMarginEdge;
+        }
 
         return new BfcSlot(
             startIndex,
-            fitLeft,
+            isRtl ? fitTrail : lead,
             y,
-            availableWidth - fitLeft - fitRight,
-            availableWidth - stretchLeft - stretchRight,
+            availableWidth - lead - fitTrail,
+            availableWidth - lead - stretchTrail,
             slotHeight
         );
     }
 
+    /** The index of the first segment below the floats that {@code clear} clears. */
     private int clearedSegment(Clear clear) {
-        int leftEnd = lastPlacedFloats[Direction.LEFT.slot()][1];
-        int rightEnd = lastPlacedFloats[Direction.RIGHT.slot()][1];
-        return switch (clear) {
-            case NONE -> NO_REGION;
-            case LEFT -> leftEnd > 0 ? leftEnd : NO_REGION;
-            case RIGHT -> rightEnd > 0 ? rightEnd : NO_REGION;
-            case BOTH -> (leftEnd > 0 || rightEnd > 0) ? Math.max(leftEnd, rightEnd) : NO_REGION;
-        };
+        int leftEnd = clear.clearsLeft() ? lastPlacedFloats[Direction.LEFT.slot()][1] : 0;
+        int rightEnd = clear.clearsRight() ? lastPlacedFloats[Direction.RIGHT.slot()][1] : 0;
+        return Math.max(leftEnd, rightEnd);
     }
 
     // === Placement implementation ===
@@ -749,31 +716,13 @@ public final class FloatContext {
         int slot = direction.slot();
         float[] cbInsets = {containingBlockLeftInset, containingBlockRightInset};
 
-        // Floats (including zero-sized floats) that occupy no segment still constrain the
-        // position of later boxes: rule 5 (a float may not be higher than the top of any
-        // earlier float) and clear (which clears past the bottom of floats on the relevant
-        // side, regardless of their width).
-        float effectiveMinY = minY;
-        if (floatCeiling != null) {
-            effectiveMinY = Math.max(effectiveMinY, floatCeiling);
-        }
-        Float clearThreshold = clearedThreshold(clear);
-        if (clearThreshold != null) {
-            effectiveMinY = Math.max(effectiveMinY, clearThreshold);
-        }
+        // A zero-sized float occupies no segment, but later floats are still placed no higher than its top and below
+        // its bottom if they clear it.
+        float effectiveMinY = TaffyMath.maybeMax(Math.max(minY, floatCeiling), clearedBottom(clear));
 
-        // Ensure that the float starts at or after the last placed float in either direction
-        // (CSS2 rule 5: the outer top of a floating box may not be higher than the outer top
-        // of any block or floated box generated by an element earlier in the source document).
+        // CSS2 float rule 5: a float may not be higher than an earlier float.
         int floatStart = Math.max(lastPlacedFloats[0][0], lastPlacedFloats[1][0]);
-        int hwm = switch (clear) {
-            case LEFT -> Math.max(floatStart, lastPlacedFloats[0][1] + 1);
-            case RIGHT -> Math.max(floatStart, lastPlacedFloats[1][1] + 1);
-            case BOTH -> Math.max(lastPlacedFloats[0][1], lastPlacedFloats[1][1]) + 1;
-            case NONE -> floatStart;
-        };
-
-        int startIdx = firstSegmentEndingAfter(hwm, effectiveMinY);
+        int startIdx = firstSegmentEndingAfter(Math.max(floatStart, clearedSegment(clear)), effectiveMinY);
         int endIdx = startIdx;
         float startY = effectiveMinY;
 
@@ -842,18 +791,18 @@ public final class FloatContext {
             // float; this keeps content positioned above it (e.g. by a negative margin) from
             // being moved down to it. The float itself may have a negative y: its containing
             // block may be pulled up by a negative margin (CSS2 float rule 4, upstream #1304).
-            float lastYEnd = segments.isEmpty()
-                             ? Float.NEGATIVE_INFINITY
-                             : segments.get(segments.size() - 1).endY;
+            float lastYEnd = segmentsEnd();
             if (startY > lastYEnd) {
-                segments.add(new Segment(lastYEnd, startY, 0.0f, 0.0f, false, false));
+                segments.add(new Segment(lastYEnd, startY, NO_FLOAT, NO_FLOAT));
             }
             float segmentStartY = Math.max(lastYEnd, startY);
 
-            Segment floatSegment = new Segment(
-                segmentStartY, segmentStartY + height, cbInsets[0], cbInsets[1], false, false);
-            floatSegment.setInset(direction, cbInsets[slot] + width);
-            floatSegment.setHasFloat(direction, true);
+            // A float without a width takes up no space, so nothing has to avoid it, but it still affects clear and
+            // the placement of later floats.
+            Segment floatSegment = new Segment(segmentStartY, segmentStartY + height, NO_FLOAT, NO_FLOAT);
+            if (width > 0.0f) {
+                floatSegment.setInset(direction, cbInsets[slot] + width);
+            }
             segments.add(floatSegment);
 
             int index = segments.size() - 1;
@@ -875,18 +824,16 @@ public final class FloatContext {
         // (upstream #1387).
         if (height == 0.0f) {
             Segment segment = segments.get(startSegmentIdx);
-            segments.add(startSegmentIdx, new Segment(
-                startY, startY, segment.leftInset, segment.rightInset,
-                segment.floatLeft, segment.floatRight));
+            segments.add(startSegmentIdx, new Segment(startY, startY, segment.leftInset, segment.rightInset));
             end = startSegmentIdx;
         }
 
         int endSegmentIdx;
         if (end == NO_REGION) {
-            float lastYEnd = segments.get(segments.size() - 1).endY;
+            float lastYEnd = segmentsEnd();
             float endY = startY + height;
             if (endY > lastYEnd) {
-                segments.add(new Segment(lastYEnd, endY, cbInsets[0], cbInsets[1], false, false));
+                segments.add(new Segment(lastYEnd, endY, NO_FLOAT, NO_FLOAT));
             }
             endSegmentIdx = segments.size() - 1;
         } else {
@@ -901,11 +848,10 @@ public final class FloatContext {
             }
         }
 
-        float placedInsetPlusWidth = placedInset + width;
-        for (int i = startSegmentIdx; i <= endSegmentIdx; i++) {
-            Segment segment = segments.get(i);
-            segment.setInset(direction, placedInsetPlusWidth);
-            segment.setHasFloat(direction, true);
+        if (width > 0.0f) {
+            for (int i = startSegmentIdx; i <= endSegmentIdx; i++) {
+                segments.get(i).setInset(direction, placedInset + width);
+            }
         }
 
         updateLastPlacedFloat(direction, startSegmentIdx, endSegmentIdx + 1);
@@ -919,8 +865,7 @@ public final class FloatContext {
                 "cannot subdivide segment " + oldSegment + " at " + divideAtY);
         }
         Segment newSegment = new Segment(
-            divideAtY, oldSegment.endY, oldSegment.leftInset, oldSegment.rightInset,
-            oldSegment.floatLeft, oldSegment.floatRight);
+            divideAtY, oldSegment.endY, oldSegment.leftInset, oldSegment.rightInset);
         oldSegment.endY = divideAtY;
         segments.add(index + 1, newSegment);
     }
@@ -931,6 +876,10 @@ public final class FloatContext {
         lastPlacedFloats[slot][1] = Math.max(lastPlacedFloats[slot][1], endExclusive);
     }
 
+    private float segmentsEnd() {
+        return segments.isEmpty() ? Float.NEGATIVE_INFINITY : segments.get(segments.size() - 1).endY;
+    }
+
     private int firstSegmentEndingAfter(int fromIndex, float y) {
         for (int i = fromIndex; i < segments.size(); i++) {
             if (segments.get(i).endY > y) {
@@ -938,15 +887,6 @@ public final class FloatContext {
             }
         }
         return segments.size();
-    }
-
-    private int firstSegmentEndingAfter(float y) {
-        for (int i = 0; i < segments.size(); i++) {
-            if (segments.get(i).endY > y) {
-                return i;
-            }
-        }
-        return NO_REGION;
     }
 
     private static boolean floatFitsHorizontally(
@@ -967,36 +907,33 @@ public final class FloatContext {
 
         float xInset = Math.max(leadInset, cbLeadInset);
         boolean fitsOppositeFloats =
-            trailInset == 0.0f || xInset + width <= bfcWidth - trailInset + FIT_TOLERANCE;
+            trailInset == NO_FLOAT || xInset + width <= bfcWidth - trailInset + FIT_TOLERANCE;
         boolean fitsContainingBlock =
-            leadInset == 0.0f || xInset + width <= bfcWidth - cbTrailInset + FIT_TOLERANCE;
+            leadInset == NO_FLOAT || xInset + width <= bfcWidth - cbTrailInset + FIT_TOLERANCE;
         return fitsOppositeFloats && fitsContainingBlock;
     }
 
-    private float maxFloatBottom() {
-        Float bottom = maxNullable(maxFloatBottom(leftFloats), maxFloatBottom(rightFloats));
-        return bottom == null ? 0.0f : bottom;
+    private void addFloat(PlacedFloatedBox floatedBox, Direction direction) {
+        hasFloats = true;
+        (direction == Direction.LEFT ? leftFloats : rightFloats).add(floatedBox);
+        int slot = direction.slot();
+        clearBottoms[slot] = maxIgnoringNaN(clearBottoms[slot], floatedBox.y() + floatedBox.height());
     }
 
-    private static Float maxFloatBottom(List<PlacedFloatedBox> floats) {
-        Float max = null;
-        for (PlacedFloatedBox box : floats) {
-            float bottom = box.y() + box.height();
-            if (max == null || bottom > max) {
-                max = bottom;
-            }
-        }
-        return max;
+    /** The bottom of the lowest float that {@code clear} clears, NaN if there is none. */
+    private float clearedBottom(Clear clear) {
+        return maxIgnoringNaN(
+            clear.clearsLeft() ? clearBottoms[Direction.LEFT.slot()] : Float.NaN,
+            clear.clearsRight() ? clearBottoms[Direction.RIGHT.slot()] : Float.NaN);
     }
 
-    private static Float maxNullable(Float left, Float right) {
-        if (left == null) {
-            return right;
-        }
-        if (right == null) {
-            return left;
-        }
-        return Math.max(left, right);
+    private float lowestFloatBottom() {
+        return maxIgnoringNaN(clearBottoms[0], clearBottoms[1]);
+    }
+
+    private static float maxIgnoringNaN(float a, float b) {
+        if (Float.isNaN(a)) return b;
+        return Float.isNaN(b) ? a : Math.max(a, b);
     }
 
     /**
@@ -1076,31 +1013,19 @@ public final class FloatContext {
      * A non-overlapping horizontal segment of the BFC container.
      *
      * <p>This is the internal counterpart of upstream's {@code Segment}. The public
-     * {@link BfcRegion} omits the {@code hasFloat} flags because they are only meaningful for
-     * the slot searches.</p>
+     * {@link BfcRegion} reports a side without floats as a zero inset instead of {@link #NO_FLOAT}.</p>
      */
     private static final class Segment {
         private float startY;
         private float endY;
         private float leftInset;
         private float rightInset;
-        private boolean floatLeft;
-        private boolean floatRight;
 
-        private Segment(
-            float startY,
-            float endY,
-            float leftInset,
-            float rightInset,
-            boolean hasFloatLeft,
-            boolean hasFloatRight
-        ) {
+        private Segment(float startY, float endY, float leftInset, float rightInset) {
             this.startY = startY;
             this.endY = endY;
             this.leftInset = leftInset;
             this.rightInset = rightInset;
-            this.floatLeft = hasFloatLeft;
-            this.floatRight = hasFloatRight;
         }
 
         private boolean containsY(float y) {
@@ -1108,34 +1033,20 @@ public final class FloatContext {
         }
 
         private Segment copy() {
-            return new Segment(startY, endY, leftInset, rightInset, floatLeft, floatRight);
+            return new Segment(startY, endY, leftInset, rightInset);
         }
 
-        /**
-         * Widens this segment's float insets and occupied sides to cover {@code other}'s.
-         */
         private void union(Segment other) {
             leftInset = Math.max(leftInset, other.leftInset);
             rightInset = Math.max(rightInset, other.rightInset);
-            floatLeft = floatLeft || other.floatLeft;
-            floatRight = floatRight || other.floatRight;
         }
 
-        /**
-         * Whether this segment is narrower than {@code other} on either side: a larger inset,
-         * or a float on a side where {@code other} has none. The latter counts even if the
-         * inset does not grow, because {@link #findBfcSlot} only applies the insets on sides
-         * that have a float.
-         */
         private boolean isNarrowerThan(Segment other) {
-            return leftInset > other.leftInset
-                   || rightInset > other.rightInset
-                   || (floatLeft && !other.floatLeft)
-                   || (floatRight && !other.floatRight);
+            return leftInset > other.leftInset || rightInset > other.rightInset;
         }
 
         private BfcRegion toRegion() {
-            return new BfcRegion(startY, endY, leftInset, rightInset);
+            return new BfcRegion(startY, endY, Math.max(0.0f, leftInset), Math.max(0.0f, rightInset));
         }
 
         private boolean fitsFloatWidth(
@@ -1157,18 +1068,9 @@ public final class FloatContext {
             }
         }
 
-        private void setHasFloat(Direction direction, boolean value) {
-            if (direction == Direction.LEFT) {
-                floatLeft = value;
-            } else {
-                floatRight = value;
-            }
-        }
-
         @Override
         public String toString() {
-            return "Segment{" + startY + ".." + endY + ", left=" + leftInset + ", right=" + rightInset
-                   + ", floatLeft=" + floatLeft + ", floatRight=" + floatRight + '}';
+            return "Segment{" + startY + ".." + endY + ", left=" + leftInset + ", right=" + rightInset + '}';
         }
     }
 
@@ -1180,7 +1082,7 @@ public final class FloatContext {
     private static final class FloatFitter {
         private final float bfcWidth;
         private double slotHeight;
-        private final float[] floatInsets = new float[2];
+        private final float[] floatInsets = {NO_FLOAT, NO_FLOAT};
         private final float[] cbInsets = new float[2];
 
         private FloatFitter(float bfcWidth, float slotHeight, float cbLeftInset, float cbRightInset) {
