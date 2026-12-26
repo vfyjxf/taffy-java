@@ -284,13 +284,12 @@ public final class Generator {
             Path committedFile = expectedRoot.resolve(entry.relativePath());
             if (Files.isRegularFile(committedFile)) {
                 System.out.println("[info] freshness allowlist entry not evaluated "
-                        + "(file outside this check): " + entry.relativePath()
-                        + " :: " + entry.method());
+                        + "(file outside this check): " + entry);
                 continue;
             }
             differences++;
             System.err.println("CHECK FAILED: allowlist entry matches no generated method: "
-                    + entry.relativePath() + " :: " + entry.method()
+                    + entry
                     + " [removeBy=" + entry.removeBy() + "]");
         }
 
@@ -349,7 +348,7 @@ public final class Generator {
             if (expectedBlock == null || actualBlock == null) {
                 failed = true;
                 System.err.println("CHECK FAILED: allowlist entry matches no test method on one side: "
-                        + relative + " :: " + entry.method()
+                        + entry
                         + " (expected=" + (expectedBlock != null)
                         + ", actual=" + (actualBlock != null)
                         + ", removeBy=" + entry.removeBy() + ")");
@@ -360,14 +359,14 @@ public final class Generator {
             if (expectedBlockText.equals(actualBlockText)) {
                 failed = true;
                 System.err.println("CHECK FAILED: stale allowlist entry (regeneration already matches): "
-                        + relative + " :: " + entry.method()
+                        + entry
                         + " [since=" + entry.since() + ", removeBy=" + entry.removeBy() + "]");
                 continue;
             }
             expectedSkips.add(new int[]{expectedBlock.startLine(), expectedBlock.endLine()});
             actualSkips.add(new int[]{actualBlock.startLine(), actualBlock.endLine()});
             allowed++;
-            System.out.println("allowlisted hand edit skipped: " + relative + " :: " + entry.method()
+            System.out.println("allowlisted hand edit skipped: " + entry
                     + " (" + entry.reason() + ")");
         }
 

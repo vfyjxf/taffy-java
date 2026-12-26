@@ -30,7 +30,14 @@ import java.util.Set;
 final class FreshnessAllowlist {
 
     /** One allowlisted hand edit. */
-    record Entry(Path relativePath, String method, String reason, String since, String removeBy) {}
+    record Entry(Path relativePath, String method, String reason, String since, String removeBy) {
+
+        /** The entry as the allowlist file names it, on every platform. */
+        @Override
+        public String toString() {
+            return relativePath.toString().replace('\\', '/') + " :: " + method;
+        }
+    }
 
     private FreshnessAllowlist() {}
 
@@ -86,7 +93,8 @@ final class FreshnessAllowlist {
         } catch (RuntimeException ex) {
             throw invalid(file, lineNumber, "invalid relative path '" + raw + "': " + ex.getMessage());
         }
-        if (path.isAbsolute()) {
+        // On Windows "/tmp" has a root, but is not absolute.
+        if (path.getRoot() != null) {
             throw invalid(file, lineNumber, "the path must be relative to the generated root: " + raw);
         }
         for (Path part : path) {
