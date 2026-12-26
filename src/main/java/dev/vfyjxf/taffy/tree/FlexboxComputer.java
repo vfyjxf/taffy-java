@@ -867,8 +867,8 @@ public class FlexboxComputer {
             padding.bottom + paddingBoxInset.bottom
         );
         FloatSize nodeInnerSize = new FloatSize(
-            TaffyMath.maybeSub(styledBasedKnownDimensions.width, contentBoxInset.left + contentBoxInset.right),
-            TaffyMath.maybeSub(styledBasedKnownDimensions.height, contentBoxInset.top + contentBoxInset.bottom)
+            Math.max(styledBasedKnownDimensions.width - contentBoxInset.left - contentBoxInset.right, 0f),
+            Math.max(styledBasedKnownDimensions.height - contentBoxInset.top - contentBoxInset.bottom, 0f)
         );
 
         // Gap
@@ -3607,16 +3607,11 @@ public class FlexboxComputer {
         // For RTL column layouts, cross axis starts from the right edge
         float contentBoxCrossOffset = isRow ? contentBoxInset.top : contentBoxInset.left;
 
-        // Calculate inner cross size for RTL column layout
-        float innerCrossSize = isRow
-                               ? containerSize.height - contentBoxInset.top - contentBoxInset.bottom
-                               : containerSize.width - contentBoxInset.left - contentBoxInset.right;
-
-        // Calculate node inner size for child layout
         FloatSize nodeInnerSize = new FloatSize(
-            containerSize.width - contentBoxInset.left - contentBoxInset.right,
-            containerSize.height - contentBoxInset.top - contentBoxInset.bottom
+            Math.max(containerSize.width - contentBoxInset.left - contentBoxInset.right, 0f),
+            Math.max(containerSize.height - contentBoxInset.top - contentBoxInset.bottom, 0f)
         );
+        float innerCrossSize = isRow ? nodeInnerSize.height : nodeInnerSize.width;
 
         // For calculating container's first baseline
         float firstVerticalBaseline = NaN;

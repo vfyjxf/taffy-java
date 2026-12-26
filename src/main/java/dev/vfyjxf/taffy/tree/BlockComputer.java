@@ -605,12 +605,10 @@ public class BlockComputer {
         float contentBoxInsetHeight = padding.top + padding.bottom + border.top + border.bottom
                                       + scrollbarGutter.top + scrollbarGutter.bottom;
         FloatSize containerContentBoxSize = new FloatSize(
-            !Float.isNaN(styledBasedKnownDimensions.width) ? styledBasedKnownDimensions.width - contentBoxInsetWidth : NaN,
+            Math.max(styledBasedKnownDimensions.width - contentBoxInsetWidth, 0f),
             // A height the parent measured from this box's content is no percentage basis for the
             // children (BL-01 / upstream #1003).
-            !Float.isNaN(styledBasedKnownDimensions.height) && inputs.heightIsDefinite()
-            ? styledBasedKnownDimensions.height - contentBoxInsetHeight
-            : NaN
+            inputs.heightIsDefinite() ? Math.max(styledBasedKnownDimensions.height - contentBoxInsetHeight, 0f) : NaN
         );
 
         // Generate item list
@@ -1475,8 +1473,8 @@ public class BlockComputer {
         // inset is subtracted from the border box basis. NaN (indefinite) stays NaN.
         // BK-08 / upstream #866 (25759dad).
         float containerInnerWidth = Math.max(0f, containerOuterWidth - contentBoxInset.left - contentBoxInset.right);
-        float childPercentageResolutionHeight = TaffyMath.maybeSub(
-            containerPercentageResolutionHeight, contentBoxInset.top + contentBoxInset.bottom);
+        float childPercentageResolutionHeight = Math.max(
+            0f, containerPercentageResolutionHeight - contentBoxInset.top - contentBoxInset.bottom);
         FloatSize parentSize = new FloatSize(containerInnerWidth, childPercentageResolutionHeight);
         // The available space depends on nothing but the width that an item stretches to, which is usually the same for
         // all of them.
@@ -1884,10 +1882,9 @@ public class BlockComputer {
         FloatSize size = output.size();
         FloatContext.Direction direction = item.floatStyle == TaffyFloat.LEFT
             ? FloatContext.Direction.LEFT : FloatContext.Direction.RIGHT;
-        // Negative margins can make the margin box negative, but then it takes up no space.
         FloatContext.FloatPlacement placement = blockContext.placeFloatedBox(
-            Math.max(0f, size.width + margin.horizontalAxisSum()),
-            Math.max(0f, size.height + margin.verticalAxisSum()),
+            floatedExtent(size.width + margin.horizontalAxisSum()),
+            floatedExtent(size.height + margin.verticalAxisSum()),
             minY, direction, item.clear);
         if (adjoinsTopMargin) blockContext.addAdjoiningFloat(direction);
 
@@ -1908,6 +1905,11 @@ public class BlockComputer {
             item.padding,
             margin
         );
+    }
+
+    /** A margin box that negative margins make negative, or whose size is not finite, takes up no space. */
+    private static float floatedExtent(float extent) {
+        return Float.isFinite(extent) ? Math.max(0f, extent) : 0f;
     }
 
     /**

@@ -970,8 +970,8 @@ public class LayoutComputer {
             FloatSize measureKnownDimensions = measureWithoutKnownSize
                 ? new FloatSize(Float.NaN, Float.NaN)
                 : new FloatSize(
-                    TaffyMath.maybeSub(sizing.clampWidth(nodeSize.width), contentBoxInsetSize.width),
-                    TaffyMath.maybeSub(sizing.clampHeight(nodeSize.height), contentBoxInsetSize.height)
+                    Math.max(sizing.clampWidth(nodeSize.width) - contentBoxInsetSize.width, 0f),
+                    Math.max(sizing.clampHeight(nodeSize.height) - contentBoxInsetSize.height, 0f)
                 );
             measuredOutput = measureLeaf(
                 node, inputs, style, measureKnownDimensions, contentAvailableSpace);
@@ -998,7 +998,7 @@ public class LayoutComputer {
             && size.height == 0
             && sizeIsKnown) {
             FloatSize collapseProbeKnownDimensions = new FloatSize(
-                TaffyMath.maybeSub(nodeSize.width, contentBoxInsetSize.width),
+                Math.max(nodeSize.width - contentBoxInsetSize.width, 0f),
                 Float.NaN
             );
             LayoutOutput probeOutput = measureLeaf(

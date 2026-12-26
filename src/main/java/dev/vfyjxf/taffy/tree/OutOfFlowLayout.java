@@ -87,13 +87,23 @@ final class OutOfFlowLayout {
         this.container = container;
         this.direction = direction;
         this.containerOverflow = containerOverflow;
-        this.area = area;
-        FloatSize areaSize = new FloatSize(area.right - area.left, area.bottom - area.top);
+        this.area = withoutNegativeSize(area, direction.isRtl());
+        FloatSize areaSize = new FloatSize(this.area.right - this.area.left, this.area.bottom - this.area.top);
         this.overflowContainer = new ScrollableOverflowUtil.Container(
             ScrollableOverflowUtil.isScrollContainer(containerOverflow), areaSize, direction.isRtl(), false,
             FloatRect.zero());
         // The scroll origin of a right-to-left container is the right edge of its area.
-        this.scrollableOverflow = new FloatRect(0f, direction.isRtl() ? Math.max(areaSize.width, 0f) : 0f, 0f, 0f);
+        this.scrollableOverflow = new FloatRect(0f, direction.isRtl() ? areaSize.width : 0f, 0f, 0f);
+    }
+
+    /** A container that is smaller than its scrollbars has an area whose edges are the wrong way around. */
+    private static FloatRect withoutNegativeSize(FloatRect area, boolean isRtl) {
+        boolean isNarrow = area.right < area.left;
+        return new FloatRect(
+            isNarrow && isRtl ? area.right : area.left,
+            isNarrow && !isRtl ? area.left : area.right,
+            area.top,
+            area.bottom < area.top ? area.top : area.bottom);
     }
 
     /** What the children laid out so far contribute to the scrollable overflow, relative to the area. */

@@ -38,6 +38,10 @@ the test suite; the previous state of this branch failed 820 of them.
 - Fixed: a negative main-axis margin was counted twice in the content size of a flex container.
 - Fixed: a flex container with only out-of-flow or hidden children lost a size given in one axis.
 - Fixed: `getDetailedGridInfo` kept the tracks of a grid that was hidden or lost its children.
+- Fixed: a relayout could leave descendants of a baseline-aligned item where a measurement had put
+  them, when the final layout of their container was unchanged. Upstream has the same defect.
+- Fixed: negative sizes in a container that is smaller than its scrollbars, and for an absolutely
+  positioned grid item whose tracks overflow the container. Upstream has the same defect.
 
 *Not ported*: `display: grid-lanes`, and hoisting an absolutely positioned box to a containing block
 other than its parent (OF-01, 28 upstream fixtures). Upstream's stricter CSS parsing (#1526, #1527,

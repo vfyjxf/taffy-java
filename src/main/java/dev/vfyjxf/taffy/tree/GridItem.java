@@ -172,7 +172,7 @@ final class GridItem {
      * Horizontal percentage margins always resolve to zero if the container size is indefinite
      * as otherwise this would introduce a cyclic dependency.
      *
-     * @param innerNodeWidth The inner width of the node, used for vertical percentage margins
+     * @param percentageBasis what the vertical percentage margins resolve against
      * @return Size with width being sum of horizontal margins, height being sum of vertical margins
      */
     FloatSize getMarginAxisSumsWithBaselineShims(float percentageBasis) {

@@ -398,8 +398,8 @@ public class GridComputer {
             padding.bottom + paddingBoxInset.bottom
         );
         FloatSize nodeInnerSize = new FloatSize(
-            TaffyMath.maybeSub(styledBasedKnownDimensions.width, contentBoxInset.left + contentBoxInset.right),
-            TaffyMath.maybeSub(styledBasedKnownDimensions.height, contentBoxInset.top + contentBoxInset.bottom)
+            Math.max(styledBasedKnownDimensions.width - contentBoxInset.left - contentBoxInset.right, 0f),
+            Math.max(styledBasedKnownDimensions.height - contentBoxInset.top - contentBoxInset.bottom, 0f)
         );
 
         // Compute available grid space for track sizing
@@ -423,12 +423,12 @@ public class GridComputer {
         // box-sizing adjustment (padding + border for content-box styles), so subtracting the content
         // box inset here does not double count it.
         FloatSize innerMinSize = new FloatSize(
-            TaffyMath.maybeSub(minSize.width, contentBoxInsetWidth),
-            TaffyMath.maybeSub(minSize.height, contentBoxInsetHeight)
+            Math.max(minSize.width - contentBoxInsetWidth, 0f),
+            Math.max(minSize.height - contentBoxInsetHeight, 0f)
         );
         FloatSize innerMaxSize = new FloatSize(
-            TaffyMath.maybeSub(maxSize.width, contentBoxInsetWidth),
-            TaffyMath.maybeSub(maxSize.height, contentBoxInsetHeight)
+            Math.max(maxSize.width - contentBoxInsetWidth, 0f),
+            Math.max(maxSize.height - contentBoxInsetHeight, 0f)
         );
 
         // First, compute constrained available space (before subtracting content box inset)
@@ -453,8 +453,8 @@ public class GridComputer {
 
         // Then compute available grid space by subtracting content box inset
         TaffySize<AvailableSpace> availableGridSpace = new TaffySize<>(
-            constrainedAvailableSpace.width.mapDefiniteValue(v -> v - contentBoxInsetWidth),
-            constrainedAvailableSpace.height.mapDefiniteValue(v -> v - contentBoxInsetHeight)
+            constrainedAvailableSpace.width.mapDefiniteValue(v -> Math.max(v - contentBoxInsetWidth, 0f)),
+            constrainedAvailableSpace.height.mapDefiniteValue(v -> Math.max(v - contentBoxInsetHeight, 0f))
         );
 
         // Gap
@@ -959,7 +959,8 @@ public class GridComputer {
         FloatLine between(Integer startLine, Integer endLine, float containerStart, float containerEnd) {
             float start = startLine == null ? (reversed ? containerEnd : containerStart) : startEdge(startLine);
             float end = endLine == null ? (reversed ? containerStart : containerEnd) : endEdge(endLine);
-            return reversed ? new FloatLine(end, start) : new FloatLine(start, end);
+            // Tracks that overflow the container can put its edge ahead of the start line, which leaves the area empty.
+            return reversed ? new FloatLine(Math.min(end, start), start) : new FloatLine(start, Math.max(end, start));
         }
 
         /** Convert a logical position (from the inline-start edge) into container coordinates. */
