@@ -10,6 +10,39 @@ signatures are unchanged, but layouts that hit the fixed defects change. The
 per-value record is [compat-golden/ALLOWLIST.md](compat-golden/ALLOWLIST.md);
 the upgrade guide is [docs/migration-1.2.md](docs/migration-1.2.md).
 
+### Aligned with upstream `6552ae50`
+
+The port now follows upstream up to `6552ae50` (2026-12), except for the two features listed
+under *Not ported* below. Upstream's own fixtures (`tests/xml`, measured in Chrome) run as part of
+the test suite; the previous state of this branch failed 820 of them.
+
+- **Definite sizes**: `LayoutInput.knownDimensionsAreDefinite` tells a size that is imposed from one
+  that was measured from the content. Percentages only resolve against the former
+  (#1003, #1440, #1439).
+- **Grid**: track sizing, item contributions and the final placement are ported anew
+  (`GridTrack`, `GridItem`, `GridTrackSizing`). A grid without tracks reports none.
+- **Out-of-flow boxes**: block, flex and grid share one implementation (`OutOfFlowLayout`).
+- **Floats**: placement, clearance, intrinsic widths and margin collapsing around floats. Only a box
+  that establishes its own block formatting context moves aside for a float.
+- **RTL**: scrollbars are on the left, and block, flex and grid mirror static positions, overflow and
+  auto margins.
+- **Requested axis** (GR-10): a parent that only needs a width no longer computes heights. A cached
+  measurement answers requests for the axes it covers.
+- **Leaf sizing** (#1447): one rule for the aspect ratio, which respects `box-sizing` and transfers a
+  size after it was clamped.
+- **Flex**: items that cannot grow contribute at most their flex basis (#1459), and measuring a
+  container agrees with laying it out (#1446).
+- **calc()** resolves its percentage as zero while the basis is unknown, instead of dropping the whole
+  value (#1455).
+- **Rounding**: ties round up on both sides of zero, so a box keeps its size wherever it is.
+- Fixed: a negative main-axis margin was counted twice in the content size of a flex container.
+- Fixed: a flex container with only out-of-flow or hidden children lost a size given in one axis.
+- Fixed: `getDetailedGridInfo` kept the tracks of a grid that was hidden or lost its children.
+
+*Not ported*: `display: grid-lanes`, and hoisting an absolutely positioned box to a containing block
+other than its parent (OF-01, 28 upstream fixtures). Upstream's stricter CSS parsing (#1526, #1527,
+#1528) has no counterpart, because this library does not parse CSS.
+
 ### Added (additive contracts from P0-b)
 
 - `MeasureFunction` + `MeasureContext`: a new measure callback that receives the
@@ -242,14 +275,11 @@ the upgrade guide is [docs/migration-1.2.md](docs/migration-1.2.md).
 ### P3 additions (partial)
 
 - `TaffyDisplay.FLOW_ROOT` (appended enum constant) with block-algorithm dispatch and
-  the margin-isolation part of a new block formatting context. Float containment and
-  float avoidance need the float layout work (F7) and are not implemented yet.
+  the margin-isolation part of a new block formatting context.
 - `TaffyStyle.itemIsCompressibleReplaced`, `isCompressibleReplaced()` and
   `setCompressibleReplaced()`; `isCompressibleReplaced()` is
   `itemIsReplaced || itemIsCompressibleReplaced`, so the default is unchanged. The
-  grid minimum-contribution cap now consults this getter. The #1351 second half
-  (`%max` on form controls) and normal-alignment replaced behaviour are still TODO
-  (T17/T4/S10).
+  grid minimum-contribution cap now consults this getter.
 
 ### Fixed
 
@@ -326,7 +356,8 @@ the upgrade guide is [docs/migration-1.2.md](docs/migration-1.2.md).
   descendants resolve against the final containing block. A `height: 50%`
   descendant of a 100px-tall content-sized abspos box now measures 50px instead
   of 0. The second pass only runs when an axis was content-derived and only
-  invalidates that out-of-flow subtree's cache.
+  invalidates that out-of-flow subtree's cache. (Superseded: upstream #1439 makes
+  a percentage height against a content-sized height behave as `auto`.)
 - **P1 batch (flex / block / grid)** — low-cost upstream fixes: flex intrinsic
   floors, scaled shrink factor, row/column clamping basis, negative-margin
   contributions, wrap constraints, unresolved-percentage flex basis, stretch /
@@ -359,10 +390,8 @@ the upgrade guide is [docs/migration-1.2.md](docs/migration-1.2.md).
   output against it. Downstream pixel/snapshot tests may need updated
   expectations.
 - **P7 batch (partial)**: float layout and clear, grid track sizing/named
-  lines/detailed info, block `contain`, flex balance. Remaining/known residuals:
-  TS-06's +646-fixture corpus, GR-10's `RequestedAxis` plumbing, float per-block
-  intrinsic width, and the indefinite-axis limited min-content rule (no upstream
-  fixture distinguishes it). ST-08 and OF-01 remain on the 1.3/2.0 line.
+  lines/detailed info, block `contain`, flex balance. ST-08 and OF-01 remain on the
+  1.3/2.0 line.
 - **P6 batch (partial)**: `position: static/fixed/sticky` keywords, out-of-flow
   alignment/safe/margins, replaced sizing, root viewport ICB and RTL root, flex
   static positions. **OF-01** (full out-of-flow hoisting with an independent OOF
@@ -374,7 +403,7 @@ the upgrade guide is [docs/migration-1.2.md](docs/migration-1.2.md).
   intrinsic main sizing uses the content size and transferred aspect-ratio
   min/max sizes are applied on demand. ST-01/FL-17/BK-19 (sizing-keyword parser,
   flex consumption, stretch-height margins) and ST-08 (min/max type change) remain
-  deferred; FL-15/16 wait for the 2.0 `knownDimensionsAreDefinite` component.
+  deferred.
 - **P4 batch**: `scrollWidth()`/`scrollHeight()` now report the reachable range
   from the scrollable-overflow rectangle instead of `contentSize`; leaf
   `contentSize` is `start padding + measured + (scroll ? end padding)` (RTL

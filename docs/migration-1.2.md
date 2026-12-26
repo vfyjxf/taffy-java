@@ -23,7 +23,22 @@ The fixes in this batch:
 | PA-03 | RTL | Root node is placed at the inline end (definite available width). |
 | PA-04 | style | `TaffyStyle.copy()` keeps the `flex` shorthand. |
 | PA-06 | block | `display: none` descendants are cleared instead of keeping stale layouts. |
-| PA-05 | abspos | Content-sized abspos boxes get a definite-final-size second pass; percentage descendants resolve against it. |
+| PA-05 | abspos | Content-sized abspos boxes get a definite-final-size second pass. |
+
+## Changes you are most likely to notice
+
+The alignment with upstream `6552ae50` makes layouts match browsers in many more cases. These are the
+ones that existing 1.1.x layouts are most likely to depend on:
+
+| Area | 1.1.x | 1.2.0 |
+| --- | --- | --- |
+| Negative main-axis margin in a content-sized flex container | Counted twice, so the container came out too small. | Counted once. |
+| `fr` columns next to `auto` ones | Could take the width of the whole grid and overflow it. | They share what the other columns leave. |
+| Percentage height inside a content-sized flex item | Resolved against the measured height. | Behaves as `auto`. |
+| RTL scroll container | The scrollbar gutter was on the right. | It is on the left. |
+| Rounding of x.5 | Away from zero. | Up, also for negative coordinates. |
+| `Layout.order` of an absolutely positioned child | 0 in flex and grid containers. | Its index among its siblings. |
+| Content next to a float (`float` is new in 1.2.0) | - | Only a box with its own block formatting context moves aside. |
 
 ## P1 layout fixes
 
@@ -53,9 +68,6 @@ keeps compiling and behaving the same:
   return defensive copies of their mutable geometry.
 - **Cache/measure overloads**: `LayoutCache` and `TaffyTree` gained
   `LayoutInput`-based cache methods; the old signatures still delegate.
-
-No layout algorithm writes the new fields yet, so the computed numbers are
-unchanged by this part of 1.2.0.
 
 ## How to compare your output with the allowlist
 
